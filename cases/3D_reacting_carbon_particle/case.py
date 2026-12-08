@@ -12,7 +12,7 @@ Gas-phase chemistry is the reduced 11-species GRI mechanism and the surface chem
 mechanism, copies of those in examples/2D_ibm_reacting_surface kept in cases/. ib_wall_order = 2 is the velocity fill only; the wall heat and species
 fluxes stay first order.
 
-    ./mfc.sh run cases/3D_reacting_carbon_particle/case.py -t pre_process simulation -n 1 --gpu -- --tstar 5   # smoke test
+    ./mfc.sh run cases/3D_reacting_carbon_particle/smoke_test/case.py -t pre_process simulation -n 1 --gpu   # smoke test
     ./mfc.sh run cases/3D_reacting_carbon_particle/case.py -t pre_process simulation -n 1 --gpu -- --thermal_bc 1
     ./mfc.sh run cases/3D_reacting_carbon_particle/case.py -t pre_process simulation -n 1 --gpu -- --cells_per_D 24
 
