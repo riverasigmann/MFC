@@ -9,7 +9,7 @@ reactions, no radiation, no solid heat capacity), so quasi-steady is a few flow-
 Kestel's, and thermal_bc = 2 takes the low (kinetic) root while one exists, so a cool T_inf may never ignite.
 
 Gas-phase chemistry is the reduced 11-species GRI mechanism and the surface chemistry the porous-graphite (Bradley/Chelliah)
-mechanism, both from examples/2D_ibm_reacting_surface. ib_wall_order = 2 is the velocity fill only; the wall heat and species
+mechanism, copies of those in examples/2D_ibm_reacting_surface kept in cases/. ib_wall_order = 2 is the velocity fill only; the wall heat and species
 fluxes stay first order.
 
     ./mfc.sh run cases/3D_reacting_carbon_particle/case.py -t pre_process simulation -n 1 --gpu -- --tstar 5   # smoke test
@@ -31,7 +31,7 @@ import sys
 import cantera as ct
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-MECH_DIR = os.path.normpath(os.path.join(HERE, "..", "..", "examples", "2D_ibm_reacting_surface"))
+MECH_DIR = os.path.normpath(os.path.join(HERE, ".."))  # cases/, shared by the cases
 GAS = os.path.join(MECH_DIR, "carbon_gasphase_reduced_gri11.yaml")
 SURF = os.path.join(MECH_DIR, "carbon_surface_bradley_11species.yaml")
 AIR = {"N2": 0.760557, "O2": 0.233, "H2O": 0.0058, "CO2": 0.000643}
