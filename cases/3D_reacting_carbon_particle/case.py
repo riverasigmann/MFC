@@ -12,13 +12,14 @@ Gas-phase chemistry is the reduced 11-species GRI mechanism and the surface chem
 mechanism, copies of those in examples/2D_ibm_reacting_surface kept in cases/. ib_wall_order = 2 is the velocity fill only; the wall heat and species
 fluxes stay first order.
 
-    ./mfc.sh run cases/3D_reacting_carbon_particle/smoke_test/case.py -t pre_process simulation -n 1 --gpu   # smoke test
-    ./mfc.sh run cases/3D_reacting_carbon_particle/case.py -t pre_process simulation -n 1 --gpu -- --thermal_bc 1
-    ./mfc.sh run cases/3D_reacting_carbon_particle/case.py -t pre_process simulation -n 1 --gpu -- --cells_per_D 24
+    ./mfc.sh run cases/3D_reacting_carbon_particle/smoke_test/case.py -t pre_process simulation -c tuo -n 1 --gpu mp   # smoke test
+    ./mfc.sh run cases/3D_reacting_carbon_particle/case.py -t pre_process simulation -c tuo -n 1 --gpu mp -- --thermal_bc 1
+    ./mfc.sh run cases/3D_reacting_carbon_particle/case.py -t pre_process simulation -c tuo -n 4 --gpu mp -- --cells_per_D 24
 
 Run each T_inf / Re / resolution in its own copy of this directory, since the output goes next to case.py. Outputs:
-D/ib_heat.dat column 3 = surface gasification rate [kg/s] (divide by pi D^2 for the mean m''), column 6 = wall temperature;
-D/ib_surface_<rank>_<save>.dat = x y z ib nx ny nz area T_wall mdot per surface point (local flux around the sphere). The end of
+D/ib_heat.dat column 3 = surface gasification rate [kg/s] (divide by pi D^2 for the mean m''); column 6 is
+Twall, 0 for thermal_bc = 2, whose wall temperature is per point in
+D/ib_surface_<rank>_<save>.dat: x y z ib nx ny nz area T_wall mdot per surface point (local flux around the sphere). The end of
 the run prints how many surface solves did not converge (fell back to an inert wall) and the [WALLFILL] tier shares.
 """
 
@@ -107,7 +108,7 @@ case = {
     "low_Mach": 0,
     "viscous": "T",
     "fd_order": 4,
-    # Characteristic subsonic inflow, outflow holding p_inf, extrapolated sides
+    # Characteristic subsonic inflow, outflow holding p_inf, periodic sides (a 2 hy D square array of spheres)
     "bc_x%beg": -7,
     "bc_x%grcbc_in": "T",
     "bc_x%vel_in(1)": u_inf,
@@ -164,9 +165,9 @@ case = {
     # Wall treatment (the master defaults, set explicitly)
     "ib_flux_wall": "T",
     "ib_ip_interp": 2,
-    "ib_wall_order": 2, # Only applies quadratic profile to velocity, not temperature.
+    "ib_wall_order": 2,  # quadratic fill for velocity only; wall heat and species fluxes stay first order
     "ib_visc_compact": "T",
-    "ib_second_order_vel": "F", # We are using ib_wall_order = 2 instead.
+    "ib_second_order_vel": "F",  # replaced by ib_wall_order = 2 (the two are refused together)
     # Fluid properties
     "fluid_pp(1)%gamma": 1.0 / (1.4 - 1.0),
     "fluid_pp(1)%eos": "stiffened_gas",
