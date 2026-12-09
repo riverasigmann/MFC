@@ -119,10 +119,10 @@ case = {
     "bc_x%end": -8,
     "bc_x%grcbc_out": "T",
     "bc_x%pres_out": args.p_inf,
-    "bc_y%beg": -3,
-    "bc_y%end": -3,
-    "bc_z%beg": -3,
-    "bc_z%end": -3,
+    "bc_y%beg": -1,
+    "bc_y%end": -1,
+    "bc_z%beg": -1,
+    "bc_z%end": -1,
     # Chemistry and transport
     "chemistry": "T",
     "chem_params%diffusion": "T",
@@ -164,9 +164,9 @@ case = {
     # Wall treatment (the master defaults, set explicitly)
     "ib_flux_wall": "T",
     "ib_ip_interp": 2,
-    "ib_wall_order": 2,
+    "ib_wall_order": 2, # Only applies quadratic profile to velocity, not temperature.
     "ib_visc_compact": "T",
-    "ib_second_order_vel": "F",
+    "ib_second_order_vel": "F", # We are using ib_wall_order = 2 instead.
     # Fluid properties
     "fluid_pp(1)%gamma": 1.0 / (1.4 - 1.0),
     "fluid_pp(1)%eos": "stiffened_gas",
