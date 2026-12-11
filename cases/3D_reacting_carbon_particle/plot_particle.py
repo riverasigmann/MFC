@@ -55,7 +55,13 @@ for path in glob.glob(os.path.join(args.run, "D", "ib_surface_*_*.dat")):
     saves[int(re.search(r"_(\d+)\.dat$", path).group(1))].append(path)
 if not saves:
     raise SystemExit(f"No D/ib_surface_*.dat in {args.run}")
-surf = {s: np.vstack([np.loadtxt(p, ndmin=2) for p in paths]) for s, paths in sorted(saves.items())}
+surf = {}
+for s, paths in sorted(saves.items()):
+    blocks = [b for b in (np.loadtxt(p, ndmin=2) for p in paths if os.path.getsize(p) > 0) if b.size]  # ranks away from the sphere write empty files
+    if blocks:
+        surf[s] = np.vstack(blocks)
+if not surf:
+    raise SystemExit(f"All D/ib_surface_*.dat in {args.run} are empty")
 
 
 def area_mean(d):
