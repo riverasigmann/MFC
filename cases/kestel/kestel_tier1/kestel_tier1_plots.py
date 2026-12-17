@@ -12,14 +12,14 @@ Writes into kestel_tier1/figures_compare/:
     2_flux_history.png      flux vs t* = t U/D (is it steady?)
     3_Ts_vs_angle.png       surface temperature vs angle from the front stagnation point
     4_flux_vs_angle.png     local carbon flux vs angle (compare shape with Kestel Fig. 3.14b, 2000 K)
-    5_Ts_rise_vs_Tinf.png   mean Ts - T_inf vs T_inf (Kestel points only if you pass --kestel-ts)
+    5_Ts_rise_vs_Tinf.png   mean Ts - T_inf vs T_inf, ours vs Kestel Fig. 3.25b (200 um)
     summary.csv             one row per run
 
 Usage (on Tuolumne, with MFC's Python, which has numpy and matplotlib):
     /p/lustre5/riverasigman1/MFC-tlj-branch/build/venv/bin/python3 kestel_tier1_plots.py \
         /p/lustre5/riverasigman1/MFC-tlj-branch/cases/kestel/kestel_tier1
 Optional:
-    --kestel-ts FILE   CSV with columns T_inf,dTs (Kestel's Ts - T_inf, read off Fig. 3.19b, dry air)
+    --kestel-ts FILE   CSV with columns T_inf,dTs to replace the built-in Fig. 3.25b readings
     --avg-frac 0.1     fraction of the run (at the end) averaged for the flux
 """
 
@@ -39,6 +39,8 @@ import matplotlib.pyplot as plt
 
 # Kestel (2016) thesis Table 3.3: carbon flux, d = 200 um, Re = 10, dry air, 1 atm (DRM22 gas chemistry)
 KESTEL_FLUX = {1500.0: 0.141, 2000.0: 0.227, 2500.0: 0.272}
+# Kestel thesis Fig. 3.25b (p. 71): Ts - T_inf at dp = 200 um, Re = 10, dry air, read off the plot (+-15 K)
+KESTEL_DTS = {1500.0: 445.0, 2000.0: 385.0, 2500.0: 305.0}
 
 # Categorical slots, fixed order (blue, orange, aqua, yellow); text stays in neutral inks
 COLORS = ["#257de0", "#f47230", "#00b894", "#f2a600"]
@@ -192,7 +194,7 @@ def main():
     surf_runs = [r for r in base + var if "theta" in r]
     # 3. Ts vs angle, 4. local flux vs angle
     for fname, key, ylab, title in [
-        ("3_Ts_vs_angle.png", "Ts", "Surface temperature T_s (K)", "Surface temperature around the sphere"),
+        ("3_Ts_vs_angle.png", "Ts", "Surface temperature T_s (K)", "T_s around the sphere"),
         ("4_flux_vs_angle.png", "mloc", "Local carbon flux (kg m⁻² s⁻¹)", "Local carbon flux around the sphere"),
     ]:
         if not surf_runs:
@@ -201,12 +203,16 @@ def main():
         for r in surf_runs:
             th, v = angle_bins(r["theta"], r["w"], r[key])
             ax.plot(th, v, color=r["color"], label=r["label"])
-            if key == "Ts":
-                ax.axhline(r["T_inf"], color=r["color"], lw=1, ls=":")
+            if key == "Ts" and "_" not in r["name"]:
+                ax.axhline(r["T_inf"], color=INK2, lw=0.8, ls=":")
+                ax.text(178, r["T_inf"], f"T∞ = {r['T_inf']:.0f} K", ha="right", va="bottom", color=INK2, fontsize=8)
+                k = KESTEL_DTS.get(round(r["T_inf"], 0))
+                if k:
+                    ax.axhline(r["T_inf"] + k, color=r["color"], lw=1.2, ls="--")
         ax.set_xlim(0, 180); ax.set_xticks(range(0, 181, 30))
         ax.set_xlabel("Angle from front stagnation point θ (deg)")
         ax.set_ylabel(ylab)
-        ax.set_title(title + (" (dotted: T∞)" if key == "Ts" else ""), loc="left", color=INK)
+        ax.set_title(title + ("" if key != "Ts" else " (dashed: Kestel Fig. 3.25b)"), loc="left", color=INK)
         ax.legend(loc="best")
         fig.tight_layout(); fig.savefig(os.path.join(out, fname)); plt.close(fig)
 
@@ -220,15 +226,13 @@ def main():
             if "Ts_mean" in r:
                 ax.plot([r["T_inf"]], [r["Ts_mean"] - r["T_inf"]], marker="D", ms=8, color=r["color"], ls="none",
                         label=f"MFC, {r['label']}")
+        kt = sorted(KESTEL_DTS.items())
+        lab = "Kestel Fig. 3.25b (200 µm, read off plot)"
         if args.kestel_ts:
             with open(args.kestel_ts) as f:
-                kt = [(float(row["T_inf"]), float(row["dTs"])) for row in csv.DictReader(f)]
-            kt.sort()
-            ax.plot([a for a, _ in kt], [b for _, b in kt], color=INK2, marker="s", ms=8, ls="--", lw=1.5,
-                    label="Kestel Fig. 3.19b (digitized)")
-        else:
-            ax.text(0.02, 0.02, "Kestel values not plotted: pass --kestel-ts", transform=ax.transAxes,
-                    color=INK2, fontsize=8)
+                kt = sorted((float(row["T_inf"]), float(row["dTs"])) for row in csv.DictReader(f))
+            lab = "Kestel (your values)"
+        ax.plot([a for a, _ in kt], [b for _, b in kt], color=INK2, marker="s", ms=8, ls="--", lw=1.5, label=lab)
         ax.set_xlabel("Ambient temperature T∞ (K)")
         ax.set_ylabel("T_s − T∞ (K)")
         ax.set_title("Surface temperature rise", loc="left", color=INK)
@@ -238,13 +242,15 @@ def main():
     with open(os.path.join(out, "summary.csv"), "w", newline="") as f:
         wr = csv.writer(f)
         wr.writerow(["run", "T_inf_K", "flux_kg_m2_s", "kestel_flux", "diff_pct", "Ts_mean_K", "Ts_min_K",
-                     "Ts_max_K", "flux_from_surface_points", "t_end_s", "tstar_end"])
+                     "Ts_max_K", "kestel_dTs", "flux_from_surface_points", "t_end_s", "tstar_end"])
         for r in base + var:
             k = KESTEL_FLUX.get(round(r["T_inf"], 0)) if "_" not in r["name"] else None
             wr.writerow([r["name"], f"{r['T_inf']:.0f}", f"{r['flux']:.4f}", k or "",
                          f"{100 * (r['flux'] - k) / k:+.1f}" if k else "",
                          f"{r.get('Ts_mean', float('nan')):.0f}", f"{r.get('Ts_min', float('nan')):.0f}",
-                         f"{r.get('Ts_max', float('nan')):.0f}", f"{r.get('flux_surf', float('nan')):.4f}",
+                         f"{r.get('Ts_max', float('nan')):.0f}",
+                         KESTEL_DTS.get(round(r["T_inf"], 0), "") if "_" not in r["name"] else "",
+                         f"{r.get('flux_surf', float('nan')):.4f}",
                          f"{r['t'][-1]:.4e}", f"{r['tstar'][-1]:.1f}"])
     print(f"\nFigures and summary.csv written to {out}")
 
