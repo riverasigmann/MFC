@@ -192,29 +192,42 @@ def main():
     fig.tight_layout(); fig.savefig(os.path.join(out, "2_flux_history.png")); plt.close(fig)
 
     surf_runs = [r for r in base + var if "theta" in r]
-    # 3. Ts vs angle, 4. local flux vs angle
-    for fname, key, ylab, title in [
-        ("3_Ts_vs_angle.png", "Ts", "Surface temperature T_s (K)", "T_s around the sphere"),
-        ("4_flux_vs_angle.png", "mloc", "Local carbon flux (kg m⁻² s⁻¹)", "Local carbon flux around the sphere"),
-    ]:
-        if not surf_runs:
-            break
+
+    # 3. Ts vs angle: one panel per T_inf, each with its own T_inf and Kestel lines
+    temps = sorted({r["T_inf"] for r in surf_runs})
+    if temps:
+        fig, axes = plt.subplots(1, len(temps), figsize=(4.2 * len(temps), 4), squeeze=False)
+        for ax, T in zip(axes[0], temps):
+            for r in [q for q in surf_runs if q["T_inf"] == T]:
+                th, v = angle_bins(r["theta"], r["w"], r["Ts"])
+                ax.plot(th, v, color=r["color"], label="MFC" + (", no gas reactions" if "nogas" in r["name"] else ""))
+            k = KESTEL_DTS.get(round(T, 0))
+            if k:
+                ax.axhline(T + k, color=INK, lw=1.4, ls="--", label=f"Kestel mean T_s ({T + k:.0f} K)")
+            ax.axhline(T, color=INK2, lw=1.0, ls=":", label=f"Ambient T∞ ({T:.0f} K)")
+            ax.set_ylim(T - 50, T + 700)
+            ax.set_xlim(0, 180); ax.set_xticks(range(0, 181, 45))
+            ax.set_title(f"T∞ = {T:.0f} K", loc="left", color=INK)
+            ax.set_xlabel("Angle from front stagnation point θ (deg)")
+            ax.legend(loc="best", fontsize=8)
+        axes[0][0].set_ylabel("Surface temperature T_s (K)")
+        fig.suptitle("Surface temperature around the sphere: MFC (solid) vs Kestel Fig. 3.25b mean (dashed)",
+                     x=0.01, ha="left", color=INK, fontsize=11)
+        fig.tight_layout(); fig.savefig(os.path.join(out, "3_Ts_vs_angle.png")); plt.close(fig)
+
+    # 4. Local flux vs angle
+    if surf_runs:
         fig, ax = plt.subplots(figsize=(6.5, 4))
         for r in surf_runs:
-            th, v = angle_bins(r["theta"], r["w"], r[key])
+            th, v = angle_bins(r["theta"], r["w"], r["mloc"])
             ax.plot(th, v, color=r["color"], label=r["label"])
-            if key == "Ts" and "_" not in r["name"]:
-                ax.axhline(r["T_inf"], color=INK2, lw=0.8, ls=":")
-                ax.text(178, r["T_inf"], f"T∞ = {r['T_inf']:.0f} K", ha="right", va="bottom", color=INK2, fontsize=8)
-                k = KESTEL_DTS.get(round(r["T_inf"], 0))
-                if k:
-                    ax.axhline(r["T_inf"] + k, color=r["color"], lw=1.2, ls="--")
         ax.set_xlim(0, 180); ax.set_xticks(range(0, 181, 30))
         ax.set_xlabel("Angle from front stagnation point θ (deg)")
-        ax.set_ylabel(ylab)
-        ax.set_title(title + ("" if key != "Ts" else " (dashed: Kestel Fig. 3.25b)"), loc="left", color=INK)
+        ax.set_ylabel("Local carbon flux (kg m⁻² s⁻¹)")
+        ax.set_title("Local carbon flux around the sphere (compare 2000 K with Kestel Fig. 3.14b)", loc="left",
+                     color=INK, fontsize=10)
         ax.legend(loc="best")
-        fig.tight_layout(); fig.savefig(os.path.join(out, fname)); plt.close(fig)
+        fig.tight_layout(); fig.savefig(os.path.join(out, "4_flux_vs_angle.png")); plt.close(fig)
 
     # 5. Mean Ts - T_inf vs T_inf
     if surf_runs:
