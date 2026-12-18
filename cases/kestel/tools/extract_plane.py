@@ -2,7 +2,7 @@
 """
 Pull a 2-D plane and line profiles out of MFC restart files, without post_process.
 
-The parallel_io restart file restart_data/<step>.dat holds each conserved variable as one global
+The parallel_io restart file restart_data/lustre_<step>.dat holds each conserved variable as one global
 (m+1)(n+1)(p+1) double array in Fortran order, so a z = const plane is one contiguous block per
 variable and costs a few MB to read instead of the full 2.4 GB file.
 
@@ -85,8 +85,8 @@ def main():
     if a.steps:
         steps = a.steps
     else:
-        steps = sorted(int(os.path.basename(f)[:-4]) for f in glob.glob(os.path.join(rd, "*.dat"))
-                       if os.path.basename(f)[:-4].isdigit())
+        steps = sorted({int(n) for f in glob.glob(os.path.join(rd, "*.dat")) if os.path.isfile(f)
+                        for n in [os.path.basename(f)[:-4].removeprefix("lustre_")] if n.isdigit()})
     if a.last:
         steps = steps[-1:]
     if not steps:
@@ -97,7 +97,10 @@ def main():
     inside = (X - xc) ** 2 + (Y - yc) ** 2 + (z[k] - zc) ** 2 < R ** 2
 
     for s in steps:
-        q = read_plane(os.path.join(rd, f"{s}.dat"), nvars, shape, k)
+        fn = os.path.join(rd, f"lustre_{s}.dat")  # MPI builds name it lustre_<step>.dat
+        if not os.path.isfile(fn):
+            fn = os.path.join(rd, f"{s}.dat")
+        q = read_plane(fn, nvars, shape, k)
         rho = q[0]
         u, v, w = q[1] / rho, q[2] / rho, q[3] / rho
         Yk = np.clip(q[6:] / rho, 0.0, None)
