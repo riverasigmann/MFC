@@ -63,6 +63,7 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("case_dir")
     ap.add_argument("--steps", type=int, nargs="*", help="restart steps (default: all in restart_data)")
+    ap.add_argument("--last", action="store_true", help="only the last restart step")
     ap.add_argument("--out", default="profiles")
     a = ap.parse_args()
 
@@ -86,6 +87,10 @@ def main():
     else:
         steps = sorted(int(os.path.basename(f)[:-4]) for f in glob.glob(os.path.join(rd, "*.dat"))
                        if os.path.basename(f)[:-4].isdigit())
+    if a.last:
+        steps = steps[-1:]
+    if not steps:
+        raise SystemExit(f"no restart files in {rd}")
     os.makedirs(os.path.join(case_dir, a.out), exist_ok=True)
 
     X, Y = np.meshgrid(x, y, indexing="ij")
@@ -122,7 +127,10 @@ def main():
         np.savetxt(os.path.join(base, f"line_y_{s}.csv"),
                    np.column_stack([(y - yc) / D] + [fields[n][i, :] for n in names]), delimiter=",",
                    header=hdr.replace("x_over_D", "y_over_D"), comments="")
-        print(f"step {s}: plane z = {z[k]:.3e} m (sphere centre {zc:.3e}), T {np.nanmin(T):.0f}-{np.nanmax(T):.0f} K")
+        # Self-check: the inflow column must come back at T_inf and p_inf if the energy reference matches MFC's.
+        T_in, p_in = np.nanmean(T[0]), np.nanmean(P[0])
+        print(f"step {s}: plane z = {z[k]:.3e} m (sphere centre {zc:.3e}), T {np.nanmin(T):.0f}-{np.nanmax(T):.0f} K, "
+              f"inflow T {T_in:.1f} K, p {p_in:.0f} Pa (case: p_inf {c['bc_x%pres_in']:.0f} Pa)")
 
 
 if __name__ == "__main__":
