@@ -1,8 +1,10 @@
 #!/usr/bin/env python3
 """
 3-D stationary spherical carbon particle: Kestel benchmark.
-GPU SCALING / TIMING CASE: Tier 1 T2000 (d = 200 um, Re = 10, dry air) cut to t* = 0.2 (~370 steps),
-one restart save at the end. Physics, grid and IB/chemistry settings are identical to kestel_tier1/T2000.
+GPU SCALING / TIMING CASE: Tier 1 T2000 (d = 200 um, Re = 10, dry air), restarted from a mid-run save
+of the finished kestel_tier1/T2000 run and advanced t* = 0.15 (~280 steps), past the start-up transient.
+Physics, grid and IB/chemistry settings are identical to kestel_tier1/T2000.
+submit_scaling.sh links that save into ./restart_data as save index 1 (read-only); this run writes index 2.
 Compare carbon flux with Kestel thesis Table 3.3 (0.141 / 0.227 / 0.272 kg m^-2 s^-1 at 1500 / 2000 / 2500 K).
 Development configuration; outer BCs and convergence require verification.
 Required mechanism files:
@@ -14,6 +16,7 @@ import json
 import os
 import sys
 import math
+import struct
 
 import cantera as ct
 
@@ -133,10 +136,10 @@ cells_per_D = 20
 cfl = 0.5
 
 # Convective nondimensional time: Tstar = t * u_inf / D
-# Timing run: t* = 0.2 is about 370 steps at 2000 K (Tier 1 T2000 took ~37k steps for t* = 20).
-# Override with an env var for a shorter/longer test, e.g. SCALING_TSTAR=0.1
-Tstar = float(os.environ.get("SCALING_TSTAR", "0.2"))
-total_frames = 1  # only the final restart save; no intermediate field output
+# Timing window after the restart: t* = 0.15 is about 280 steps at 2000 K (~1850 steps per t*).
+# Override for a shorter/longer window, e.g. SCALING_TSTAR=0.1
+Tstar = float(os.environ.get("SCALING_TSTAR", "0.15"))
+total_frames = 1
 
 # Chemistry and transport
 chemistry = "T"
@@ -220,9 +223,21 @@ x_off, y_off, z_off = dx / 3.0, dx / 5.0, dx / 7.0
 # dt and NT provide diagnostic estimates only; MFC uses CFL-based
 # adaptive time stepping for the actual simulation.
 dt = cfl * dx / (u_inf + a_inf)
-Tend = Tstar * D / u_inf
-NT = int(Tend / dt)
-t_save = Tend / total_frames
+NT = int(Tstar * D / u_inf / dt)
+
+# Restart: the linked save is index 1. MFC resumes at the time stored in ib_state_1.dat (first real),
+# not at t_save*n_start. Choosing t_save just under t_stop/2 keeps int(t_restart/t_save) = 1 (no save
+# during the window) and makes the single final save index 2, so the linked index-1 files are never written.
+ib_state_file = os.path.join(current_dir, "restart_data", "ib_state_1.dat")
+if os.path.exists(ib_state_file):
+    with open(ib_state_file, "rb") as f:
+        t_restart = struct.unpack("d", f.read(8))[0]
+else:  # lets the case print before submit_scaling.sh has linked the save
+    t_restart = 10.0 * D / u_inf
+Tend = t_restart + Tstar * D / u_inf
+t_save = 0.499999 * Tend
+if not (1.0 <= t_restart / t_save < 2.0):
+    raise ValueError(f"restart time {t_restart:.4e} s too early for a t* = {Tstar} window; use a later save")
 
 #
 # DIAGNOSTICS
@@ -250,6 +265,7 @@ Domain in y          = [{Ly0:.4f}, {Ly1:.4f}] m
 Domain in z          = [{Lz0:.4f}, {Lz1:.4f}] m
 Total grid pts       = {Nx*Ny*Nz}
 Thermal diffusivity  = {alpha_inf:.6e} m^2/s
+Restart time         = {t_restart:.6e} s (t* = {t_restart*u_inf/D:.2f})
 Final time           = {Tend:.6e} s
 Grid size            = {dx:.6e}, {dy:.6e}, {dz:.6e} m
 Grid indices (m,n,p) = {m}, {n}, {p}
@@ -282,7 +298,7 @@ case = {
     # Time integration
     "cfl_adap_dt": "T",
     "cfl_target": cfl,
-    "n_start": 0,
+    "n_start": 1,  # restart from the linked save (index 1)
     "t_save": t_save,
     "t_stop": Tend,
     "t_step_print": 1,

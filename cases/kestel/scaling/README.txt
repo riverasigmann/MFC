@@ -1,8 +1,13 @@
 GPU scaling + case-optimization timing study (Kestel Tier 1 sphere)
 ====================================================================
-base/      Tier 1 T2000 case, unchanged except t* = 0.2 (~370 steps) and a single
-           restart save at the end. Same 300 x 240 x 240 = 17.3 M cells, IB, surface
-           chemistry, ib_heat/ib_force histories as the production runs.
+base/      Tier 1 T2000 case restarted from save 10 (t* = 10) of the finished
+           kestel_tier1/T2000 run, advanced t* = 0.15 (~280 steps), so the timing is in
+           the settled flow, not the start-up transient. Same 300 x 240 x 240 = 17.3 M
+           cells, IB, surface chemistry, ib_heat/ib_force histories as production.
+           The 17M-cell field file is symlinked (read only, as save index 1); the small
+           IB/grid files are copied. Each job writes one new save (index 2, ~2-3 GB):
+           rm runs/*/restart_data/*_2.dat afterwards to free the space.
+           Other save: SAVE=15 bash submit_scaling.sh submit. Other run: SRC=<restart_data>.
 runs.txt   One row per job: label, nodes, tasks (GPUs) per node, case optimization, walltime.
 submit_scaling.sh   build | submit [labels] | dry [labels]. Copies base/ into runs/<label>/
            (separate folders so outputs don't collide) and calls ./mfc.sh run for each row.
@@ -21,5 +26,5 @@ Notes
 - Rebuild happens automatically when a baked-in parameter or a mechanism yaml changes.
   Grid size, T_inf, Re, emissivity, node count, t_stop do NOT trigger a rebuild.
 - Under case optimization, edits to baked-in params need a rebuild (mfc.sh run does it).
-- Timing covers the first t* = 0.2, where IB surface-solve failures are most frequent,
-  so s/step may be a bit pessimistic vs. the production average. Relative numbers hold.
+- Restarts are rank-count independent (parallel_io single-file saves), so all node counts
+  start from the same state. pre_process is skipped automatically (n_start > 0).
