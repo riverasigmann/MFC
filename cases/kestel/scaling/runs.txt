@@ -1,0 +1,10 @@
+# label      nodes  tasks/node  case_opt  walltime
+# Each row becomes runs/<label>/ and one ./mfc.sh run submission (job name ks-<label>).
+g1           1      1           on        00:55:00
+g2           1      2           on        00:45:00
+N1           1      4           on        00:30:00
+N2           2      4           on        00:30:00
+N3           3      4           on        00:30:00
+N4           4      4           on        00:30:00
+N1_noopt     1      4           off       00:40:00
+N4_noopt     4      4           off       00:30:00
