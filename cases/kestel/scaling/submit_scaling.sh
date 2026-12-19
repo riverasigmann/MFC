@@ -12,11 +12,12 @@
 #   bash submit_scaling.sh dry N1                # print the commands, submit nothing
 #
 # Env overrides: MFC_ROOT (default below), PARTITION (default pdebug), BUILD_JOBS (default 16),
-#   SRC (restart_data of the finished run), SAVE (save index to restart from), SCALING_TSTAR (window, default 0.15).
+#   GPU (default mp), SRC (restart_data of the finished run), SAVE (save index to restart from), SCALING_TSTAR (window, default 0.15).
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 MFC_ROOT="${MFC_ROOT:-/p/lustre5/riverasigman1/MFC-tlj-branch}"
 PARTITION="${PARTITION:-pdebug}"
 BUILD_JOBS="${BUILD_JOBS:-16}"
+GPU="${GPU:-mp}"   # OpenMP offload build (amdflang); passed explicitly so a stale build/lock.yaml cannot make a CPU build
 SRC="${SRC:-$MFC_ROOT/cases/kestel/kestel_tier1/T2000/restart_data}"
 SAVE="${SAVE:-10}"
 mode="${1:-}"; shift || true
@@ -30,7 +31,7 @@ if [[ "$mode" == "build" ]]; then
     # Every run in runs.txt (and kestel_tier1 T1500/T2000/T2500, Tier 2) shares this binary,
     # because grid size, node count, T_inf and Re are not baked in.
     set -x
-    ./mfc.sh build -i "$HERE/base/case.py" --case-optimization -t pre_process simulation -j "$BUILD_JOBS"
+    ./mfc.sh build -i "$HERE/base/case.py" --case-optimization -t pre_process simulation --gpu "$GPU" -j "$BUILD_JOBS"
     exit 0
 fi
 
@@ -63,7 +64,7 @@ while read -r label nodes tpn opt wall start; do
 
     dir="$HERE/runs/$label"
     flag=""; [[ "$opt" == "on" ]] && flag="--case-optimization"
-    cmd=(./mfc.sh run "$dir/case.py" -e batch -c tuo -p "$PARTITION" -N "$nodes" -n "$tpn" -w "$wall" --name "ks-$label" -j "$BUILD_JOBS" $flag)
+    cmd=(./mfc.sh run "$dir/case.py" -e batch -c tuo -p "$PARTITION" -N "$nodes" -n "$tpn" -w "$wall" --name "ks-$label" --gpu "$GPU" -j "$BUILD_JOBS" $flag)
 
     if [[ "$mode" == "dry" ]]; then [[ "$start" == "fresh" ]] || check_src; echo "${cmd[*]}   # $start"; continue; fi
     if [[ -e "$dir/restart_data" ]]; then echo "SKIP $label: $dir exists (rm -rf it to rerun)"; continue; fi
