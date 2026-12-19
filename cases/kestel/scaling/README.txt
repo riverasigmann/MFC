@@ -8,7 +8,9 @@ base/      Tier 1 T2000 case restarted from save 10 (t* = 10) of the finished
            IB/grid files are copied. Each job writes one new save (index 2, ~2-3 GB):
            rm runs/*/restart_data/*_2.dat afterwards to free the space.
            Other save: SAVE=15 bash submit_scaling.sh submit. Other run: SRC=<restart_data>.
-runs.txt   One row per job: label, nodes, tasks (GPUs) per node, case optimization, walltime.
+runs.txt   One row per job: label, nodes, tasks (GPUs) per node, case optimization, walltime, start.
+           fresh_N1 / fresh_N4: fresh start (pre_process + simulation), t* 0 to 0.2, to see
+           whether the start-up transient changes which node count is best.
 submit_scaling.sh   build | submit [labels] | dry [labels]. Copies base/ into runs/<label>/
            (separate folders so outputs don't collide) and calls ./mfc.sh run for each row.
 scaling_summary.py  Table of s/step, parallel efficiency, GPU-hours per 37k-step run.

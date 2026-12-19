@@ -1,10 +1,13 @@
-# label      nodes  tasks/node  case_opt  walltime
+# label      nodes  tasks/node  case_opt  walltime  start
 # Each row becomes runs/<label>/ and one ./mfc.sh run submission (job name ks-<label>).
-g1           1      1           on        00:55:00
-g2           1      2           on        00:45:00
-N1           1      4           on        00:30:00
-N2           2      4           on        00:30:00
-N3           3      4           on        00:30:00
-N4           4      4           on        00:30:00
-N1_noopt     1      4           off       00:40:00
-N4_noopt     4      4           off       00:30:00
+# start: restart = from save SAVE of the finished T2000 run (settled flow); fresh = t* 0 to 0.2 (start-up transient).
+g1           1      1           on        00:55:00  restart
+g2           1      2           on        00:45:00  restart
+N1           1      4           on        00:30:00  restart
+N2           2      4           on        00:30:00  restart
+N3           3      4           on        00:30:00  restart
+N4           4      4           on        00:30:00  restart
+N1_noopt     1      4           off       00:40:00  restart
+N4_noopt     4      4           off       00:30:00  restart
+fresh_N1     1      4           on        00:30:00  fresh
+fresh_N4     4      4           on        00:30:00  fresh

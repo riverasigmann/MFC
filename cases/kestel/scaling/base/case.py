@@ -137,8 +137,14 @@ cfl = 0.5
 
 # Convective nondimensional time: Tstar = t * u_inf / D
 # Timing window after the restart: t* = 0.15 is about 280 steps at 2000 K (~1850 steps per t*).
-# Override for a shorter/longer window, e.g. SCALING_TSTAR=0.1
-Tstar = float(os.environ.get("SCALING_TSTAR", "0.15"))
+# A fresh start (no linked save, the fresh_* runs) times t* 0 to 0.2 (~370 steps), the start-up transient.
+# Override either window, e.g. SCALING_TSTAR=0.1 or SCALING_FRESH_TSTAR=0.1
+ib_state_file = os.path.join(current_dir, "restart_data", "ib_state_1.dat")
+restart = os.path.exists(ib_state_file)
+if restart:
+    Tstar = float(os.environ.get("SCALING_TSTAR", "0.15"))
+else:
+    Tstar = float(os.environ.get("SCALING_FRESH_TSTAR", "0.2"))
 total_frames = 1
 
 # Chemistry and transport
@@ -228,16 +234,17 @@ NT = int(Tstar * D / u_inf / dt)
 # Restart: the linked save is index 1. MFC resumes at the time stored in ib_state_1.dat (first real),
 # not at t_save*n_start. Choosing t_save just under t_stop/2 keeps int(t_restart/t_save) = 1 (no save
 # during the window) and makes the single final save index 2, so the linked index-1 files are never written.
-ib_state_file = os.path.join(current_dir, "restart_data", "ib_state_1.dat")
-if os.path.exists(ib_state_file):
+if restart:
     with open(ib_state_file, "rb") as f:
         t_restart = struct.unpack("d", f.read(8))[0]
-else:  # lets the case print before submit_scaling.sh has linked the save
-    t_restart = 10.0 * D / u_inf
-Tend = t_restart + Tstar * D / u_inf
-t_save = 0.499999 * Tend
-if not (1.0 <= t_restart / t_save < 2.0):
-    raise ValueError(f"restart time {t_restart:.4e} s too early for a t* = {Tstar} window; use a later save")
+    Tend = t_restart + Tstar * D / u_inf
+    t_save = 0.499999 * Tend
+    if not (1.0 <= t_restart / t_save < 2.0):
+        raise ValueError(f"restart time {t_restart:.4e} s too early for a t* = {Tstar} window; use a later save")
+else:  # fresh start from t = 0 (pre_process runs); one save at the end
+    t_restart = 0.0
+    Tend = Tstar * D / u_inf
+    t_save = Tend
 
 #
 # DIAGNOSTICS
@@ -298,7 +305,7 @@ case = {
     # Time integration
     "cfl_adap_dt": "T",
     "cfl_target": cfl,
-    "n_start": 1,  # restart from the linked save (index 1)
+    "n_start": 1 if restart else 0,  # 1 = restart from the linked save
     "t_save": t_save,
     "t_stop": Tend,
     "t_step_print": 1,

@@ -8,6 +8,7 @@
 #   bash submit_scaling.sh build                 # one-time case-optimized build (login node, ~minutes)
 #   bash submit_scaling.sh submit                # submit every row in runs.txt
 #   bash submit_scaling.sh submit N1 N2          # submit only some rows
+#   bash submit_scaling.sh submit fresh_N1 fresh_N4   # the two fresh-start (t* 0-0.2) jobs
 #   bash submit_scaling.sh dry N1                # print the commands, submit nothing
 #
 # Env overrides: MFC_ROOT (default below), PARTITION (default pdebug), BUILD_JOBS (default 16),
@@ -33,10 +34,12 @@ if [[ "$mode" == "build" ]]; then
     exit 0
 fi
 
-[[ "$mode" == "submit" || "$mode" == "dry" ]] || { sed -n 2,16p "${BASH_SOURCE[0]}"; exit 1; }
-for f in lustre_$SAVE.dat ib_state_$SAVE.dat; do
-    [[ -f "$SRC/$f" ]] || { echo "Missing $SRC/$f (set SRC=... or SAVE=...)"; ls "$SRC" | head -40; exit 1; }
-done
+[[ "$mode" == "submit" || "$mode" == "dry" ]] || { sed -n 2,17p "${BASH_SOURCE[0]}"; exit 1; }
+check_src() {
+    for f in lustre_$SAVE.dat ib_state_$SAVE.dat; do
+        [[ -f "$SRC/$f" ]] || { echo "Missing $SRC/$f (set SRC=... or SAVE=...)"; ls "$SRC" | head -40; exit 1; }
+    done
+}
 
 link_restart() {  # $1 = run folder
     local rd="$1/restart_data" f b
@@ -54,7 +57,7 @@ link_restart() {  # $1 = run folder
 }
 
 want=("$@")
-while read -r label nodes tpn opt wall; do
+while read -r label nodes tpn opt wall start; do
     [[ -z "$label" || "$label" == \#* ]] && continue
     if (( ${#want[@]} )) && [[ ! " ${want[*]} " == *" $label "* ]]; then continue; fi
 
@@ -62,11 +65,11 @@ while read -r label nodes tpn opt wall; do
     flag=""; [[ "$opt" == "on" ]] && flag="--case-optimization"
     cmd=(./mfc.sh run "$dir/case.py" -e batch -c tuo -p "$PARTITION" -N "$nodes" -n "$tpn" -w "$wall" --name "ks-$label" -j "$BUILD_JOBS" $flag)
 
-    if [[ "$mode" == "dry" ]]; then echo "${cmd[*]}"; continue; fi
+    if [[ "$mode" == "dry" ]]; then [[ "$start" == "fresh" ]] || check_src; echo "${cmd[*]}   # $start"; continue; fi
     if [[ -e "$dir/restart_data" ]]; then echo "SKIP $label: $dir exists (rm -rf it to rerun)"; continue; fi
     mkdir -p "$dir"
     cp "$HERE"/base/{case.py,points.in,*.yaml} "$dir/"
-    link_restart "$dir"
-    echo "=== $label: $nodes node(s) x $tpn GPU(s), case optimization $opt ==="
+    [[ "$start" == "fresh" ]] || { check_src; link_restart "$dir"; }
+    echo "=== $label: $nodes node(s) x $tpn GPU(s), case optimization $opt, $start ==="
     "${cmd[@]}"
 done < "$HERE/runs.txt"
