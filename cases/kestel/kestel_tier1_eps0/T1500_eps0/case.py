@@ -131,6 +131,9 @@ if any(abs(v) > 1e-12 for v in particles[0][:3]):
 cells_per_D = 20
 cfl = 0.5
 
+# Restart from save N (a restart_data/lustre_N.dat): ./mfc.sh run case.py ... -t simulation -- --n_start N
+n_start = int(sys.argv[sys.argv.index("--n_start") + 1]) if "--n_start" in sys.argv else 0
+
 # Convective nondimensional time: Tstar = t * u_inf / D
 frames_per_Tstar = 1  # 3-D fields are large; ib_heat history is written every step
 Tstar = 5.0  # flux is steady by t* ~ 5 in the Tier 1 runs (Tom 12-18)
@@ -280,7 +283,7 @@ case = {
     # Time integration
     "cfl_adap_dt": "T",
     "cfl_target": cfl,
-    "n_start": 0,
+    "n_start": n_start,
     "t_save": t_save,
     "t_stop": Tend,
     "t_step_print": 1,

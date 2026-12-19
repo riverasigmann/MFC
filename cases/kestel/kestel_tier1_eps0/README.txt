@@ -20,3 +20,10 @@ the t* = 20 runs (2.7-3.8 h on 16 GPUs), so about 1 h; 2 h walltime leaves margi
       -e batch -p pbatch -N 4 -n 4 -w 02:00:00 --gpu mp -# k1e0_T2500
 These use the Bradley surface file, so if the last build was T1500_LB (Libby & Blake),
 expect a chemistry rebuild before the first job is submitted.
+
+Restart (12-19: T1500/T2000 timed out on pdebug). case.py takes --n_start N after "--":
+  N = last complete save, i.e. the highest k with restart_data/lustre_k.dat AND ib_state_k.dat.
+  ./mfc.sh run cases/kestel/kestel_tier1_eps0/T1500_eps0/case.py -c tuo -t simulation --case-optimization -j 8 \
+      -e batch -p pdebug -N 4 -n 4 -w 01:00:00 --gpu mp -# k1e0_T1500_r -- --n_start N
+Simulation only (no pre_process). The resumed run writes D/ib_heat_n<N>.dat and D/ib_forces_n<N>.dat;
+the original D/ib_heat.dat is kept (drop its rows after save N's time when stitching).
