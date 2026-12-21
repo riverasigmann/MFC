@@ -32,7 +32,8 @@ module m_riemann_solver_hllc
     use m_thermochem, only: gas_constant, get_mixture_molecular_weight, get_species_enthalpies_rt, molecular_weights
     use m_thermochem_state, only: get_mixture_caloric_state
     use m_riemann_state
-    use m_ibm, only: ib_markers, ib_wall_src, ib_wall_theta, ibw_e, ibw_u, ibw_a, ibw_m, ibw_v, ibw_f, inj_alpha_trace
+    use m_ibm, only: ib_markers, ib_markers_fine, ibw_fine, ib_wall_src, ib_wall_theta, ibw_e, ibw_u, ibw_a, ibw_m, ibw_v, ibw_f, &
+        & inj_alpha_trace
 
     implicit none
 
@@ -55,7 +56,7 @@ contains
         ! Compiled only when case optimization selects this solver
 
         #:if not MFC_CASE_OPTIMIZATION or riemann_solver in (-1, 2)
-            #:if not MFC_CASE_OPTIMIZATION and USING_AMD
+            #:if not MFC_CASE_OPTIMIZATION and FIXED_BOUNDS
                 real(wp), dimension(amd_num_fluids_max) :: alpha_rho_L, alpha_rho_R
                 real(wp), dimension(amd_num_fluids_max) :: alpha_L, alpha_R
                 real(wp), dimension(amd_num_fluids_max) :: alpha_lim_L, alpha_lim_R
@@ -96,7 +97,7 @@ contains
             real(wp)                             :: xi_L_m1, xi_R_m1  !< xi_L/R - 1, computed without cancellation
             real(wp)                             :: xi_M, xi_P
             real(wp)                             :: xi_MP, xi_PP
-            #:if not MFC_CASE_OPTIMIZATION and USING_AMD
+            #:if not MFC_CASE_OPTIMIZATION and FIXED_BOUNDS
                 real(wp), dimension(amd_nb_max) :: R0_L, R0_R
                 real(wp), dimension(amd_nb_max) :: V0_L, V0_R
                 real(wp), dimension(amd_nb_max) :: P0_L, P0_R
@@ -1454,11 +1455,17 @@ contains
                                         #:if not HYPO
                                             ib_fw = .false.
                                             if (ib_flux_wall) then
-                                                if ((ib_markers%sf(${SF('')}$) == 0) .neqv. (ib_markers%sf(${SF(' + 1')}$) == 0)) &
-                                                    & then
+                                                ! an AMR fine slab's markers are ib_markers_fine
+                                                if (ibw_fine) then
+                                                    ib_fw = (ib_markers_fine%sf(${SF('')}$) == 0) &
+                                                             & .neqv. (ib_markers_fine%sf(${SF(' + 1')}$) == 0)
+                                                    fw_o = merge(0, 1, ib_markers_fine%sf(${SF('')}$) /= 0)
+                                                else
+                                                    ib_fw = (ib_markers%sf(${SF('')}$) == 0) .neqv. (ib_markers%sf(${SF(' + 1')}$) &
+                                                             & == 0)
                                                     fw_o = merge(0, 1, ib_markers%sf(${SF('')}$) /= 0)
-                                                    ib_fw = ib_wall_src(ibw_a)%sf(${SF(' + fw_o')}$) > 0._wp
                                                 end if
+                                                if (ib_fw) ib_fw = ib_wall_src(ibw_a)%sf(${SF(' + fw_o')}$) > 0._wp
                                             end if
                                             if (ib_fw) then
                                                 fw_a = real(1 - 2*fw_o, &
