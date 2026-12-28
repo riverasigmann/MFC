@@ -32,7 +32,8 @@ module m_riemann_solver_hllc
     use m_thermochem, only: gas_constant, get_mixture_molecular_weight, get_species_enthalpies_rt, molecular_weights
     use m_thermochem_state, only: get_mixture_caloric_state
     use m_riemann_state
-    use m_ibm, only: ib_markers, ib_wall_src, ib_wall_theta, ibw_e, ibw_u, ibw_a, ibw_m, ibw_v, ibw_f, inj_alpha_trace
+    use m_ibm, only: ib_markers, ib_markers_fine, ibw_fine, ib_wall_src, ib_wall_theta, ibw_e, ibw_u, ibw_a, ibw_m, ibw_v, ibw_f, &
+        & inj_alpha_trace
 
     implicit none
 
@@ -55,7 +56,7 @@ contains
         ! Compiled only when case optimization selects this solver
 
         #:if not MFC_CASE_OPTIMIZATION or riemann_solver in (-1, 2)
-            #:if not MFC_CASE_OPTIMIZATION and USING_AMD
+            #:if not MFC_CASE_OPTIMIZATION and FIXED_BOUNDS
                 real(wp), dimension(amd_num_fluids_max) :: alpha_rho_L, alpha_rho_R
                 real(wp), dimension(amd_num_fluids_max) :: alpha_L, alpha_R
                 real(wp), dimension(amd_num_fluids_max) :: alpha_lim_L, alpha_lim_R
@@ -96,7 +97,7 @@ contains
             real(wp)                             :: xi_L_m1, xi_R_m1  !< xi_L/R - 1, computed without cancellation
             real(wp)                             :: xi_M, xi_P
             real(wp)                             :: xi_MP, xi_PP
-            #:if not MFC_CASE_OPTIMIZATION and USING_AMD
+            #:if not MFC_CASE_OPTIMIZATION and FIXED_BOUNDS
                 real(wp), dimension(amd_nb_max) :: R0_L, R0_R
                 real(wp), dimension(amd_nb_max) :: V0_L, V0_R
                 real(wp), dimension(amd_nb_max) :: P0_L, P0_R
@@ -266,16 +267,22 @@ contains
                                     ! so the sound speed below never reads an undefined value.
                                     c_sum_Yi_Phi = 0._wp
 
+                                    call s_compute_speed_of_sound(pres_L, rho_L, gamma_L, pi_inf_L, alpha_L, c_L, alpha_rho_L)
+
+                                    call s_compute_speed_of_sound(pres_R, rho_R, gamma_R, pi_inf_R, alpha_R, c_R, alpha_rho_R)
+
+                                    ! Low Mach correction
+                                    if (low_Mach == 2) then
+                                        call s_apply_low_Mach_velocity(vel_L_rms, vel_R_rms, c_L, c_R, vel_L(dir_idx(1)), &
+                                                                       & vel_R(dir_idx(1)), rho_L, rho_R, E_L, E_R, H_L, H_R)
+                                    end if
+
                                     ! Only the pressure-based wave-speed estimate reads the averaged state, and the Roe
                                     ! average costs eight square roots per face.
                                     if (wave_speeds == wave_speeds_pressure) then
                                         call s_compute_average_state(rho_L, rho_R, vel_L, vel_R, H_L, H_R, gamma_L, gamma_R, &
                                                                      & qv_L, qv_R, rho_avg, vel_avg_rms, H_avg, gamma_avg, qv_avg)
                                     end if
-
-                                    call s_compute_speed_of_sound(pres_L, rho_L, gamma_L, pi_inf_L, alpha_L, c_L, alpha_rho_L)
-
-                                    call s_compute_speed_of_sound(pres_R, rho_R, gamma_R, pi_inf_R, alpha_R, c_R, alpha_rho_R)
 
                                     ! Only the pressure-based wave-speed estimate reads the averaged state, and building it
                                     ! costs eight square roots per face under the Roe average.
@@ -290,12 +297,6 @@ contains
                                         do i = 1, 2
                                             Re_avg_rs_vf(${SF('')}$, i) = 2._wp/(1._wp/Re_L(i) + 1._wp/Re_R(i))
                                         end do
-                                    end if
-
-                                    ! Low Mach correction
-                                    if (low_Mach == 2) then
-                                        call s_apply_low_Mach_velocity(vel_L_rms, vel_R_rms, c_L, c_R, vel_L(dir_idx(1)), &
-                                                                       & vel_R(dir_idx(1)))
                                     end if
 
                                     ! COMPUTING THE DIRECT WAVE SPEEDS
@@ -392,10 +393,7 @@ contains
                                     end do
 
                                     ! Advection velocity source: interface velocity for volume fraction transport
-                                    vel_src_rs_vf(${SF('')}$, &
-                                                  & dir_idx(1)) = xi_M*(vel_L(dir_idx(1)) + (s_S*(xi_MP*xi_L_m1 + 1) &
-                                                  & - vel_L(dir_idx(1)))) + xi_P*(vel_R(dir_idx(1)) + (s_S*(xi_PP*xi_R_m1 + 1) &
-                                                  & - vel_R(dir_idx(1))))
+                                    vel_src_rs_vf(${SF('')}$, dir_idx(1)) = s_S
                                     $:VISC_TAN_VEL_SRC()
 
                                     ! INTERNAL ENERGIES ADVECTION FLUX. K-th pressure and velocity in preparation for the internal
@@ -553,6 +551,16 @@ contains
                                     H_L = (E_L + pres_L)/rho_L
                                     H_R = (E_R + pres_R)/rho_R
 
+                                    call s_compute_speed_of_sound(pres_L, rho_L, gamma_L, pi_inf_L, alpha_L, c_L, alpha_rho_L)
+
+                                    call s_compute_speed_of_sound(pres_R, rho_R, gamma_R, pi_inf_R, alpha_R, c_R, alpha_rho_R)
+
+                                    ! Low Mach correction
+                                    if (low_Mach == 2) then
+                                        call s_apply_low_Mach_velocity(vel_L_rms, vel_R_rms, c_L, c_R, vel_L(dir_idx(1)), &
+                                                                       & vel_R(dir_idx(1)), rho_L, rho_R, E_L, E_R, H_L, H_R)
+                                    end if
+
                                     if (avg_state == avg_state_arithmetic) then
                                         $:GPU_LOOP(parallelism='[seq]')
                                         do i = 1, nb
@@ -642,10 +650,6 @@ contains
                                         end do
                                     end if
 
-                                    call s_compute_speed_of_sound(pres_L, rho_L, gamma_L, pi_inf_L, alpha_L, c_L, alpha_rho_L)
-
-                                    call s_compute_speed_of_sound(pres_R, rho_R, gamma_R, pi_inf_R, alpha_R, c_R, alpha_rho_R)
-
                                     ! Only the pressure-based wave-speed estimate reads the averaged state, and building it
                                     ! costs eight square roots per face under the Roe average.
                                     if (wave_speeds == wave_speeds_pressure) then
@@ -660,12 +664,6 @@ contains
                                         do i = 1, 2
                                             Re_avg_rs_vf(${SF('')}$, i) = 2._wp/(1._wp/Re_L(i) + 1._wp/Re_R(i))
                                         end do
-                                    end if
-
-                                    ! Low Mach correction
-                                    if (low_Mach == 2) then
-                                        call s_apply_low_Mach_velocity(vel_L_rms, vel_R_rms, c_L, c_R, vel_L(dir_idx(1)), &
-                                                                       & vel_R(dir_idx(1)))
                                     end if
 
                                     if (wave_speeds == wave_speeds_direct) then
@@ -1091,6 +1089,16 @@ contains
                                             H_R = (E_R + pres_R)/rho_R
                                         #:endif
 
+                                        call s_compute_speed_of_sound(pres_L, rho_L, gamma_L, pi_inf_L, alpha_L, c_L, alpha_rho_L)
+
+                                        call s_compute_speed_of_sound(pres_R, rho_R, gamma_R, pi_inf_R, alpha_R, c_R, alpha_rho_R)
+
+                                        ! Low Mach correction
+                                        if (low_Mach == 2) then
+                                            call s_apply_low_Mach_velocity(vel_L_rms, vel_R_rms, c_L, c_R, vel_L(dir_idx(1)), &
+                                                                           & vel_R(dir_idx(1)), rho_L, rho_R, E_L, E_R, H_L, H_R)
+                                        end if
+
                                         ! Only the pressure-based wave-speed estimate reads the averaged state, and the Roe
                                         ! average costs eight square roots per face.
                                         if (wave_speeds == wave_speeds_pressure) then
@@ -1109,10 +1117,6 @@ contains
                                             end if
                                         end if
 
-                                        call s_compute_speed_of_sound(pres_L, rho_L, gamma_L, pi_inf_L, alpha_L, c_L, alpha_rho_L)
-
-                                        call s_compute_speed_of_sound(pres_R, rho_R, gamma_R, pi_inf_R, alpha_R, c_R, alpha_rho_R)
-
                                         ! Only the pressure-based wave-speed estimate reads the averaged state, and building it
                                         ! costs eight square roots per face under the Roe average.
                                         if (wave_speeds == wave_speeds_pressure) then
@@ -1129,12 +1133,6 @@ contains
                                             do i = 1, 2
                                                 Re_avg_rs_vf(${SF('')}$, i) = 2._wp/(1._wp/Re_L(i) + 1._wp/Re_R(i))
                                             end do
-                                        end if
-
-                                        ! Low Mach correction
-                                        if (low_Mach == 2) then
-                                            call s_apply_low_Mach_velocity(vel_L_rms, vel_R_rms, c_L, c_R, vel_L(dir_idx(1)), &
-                                                                           & vel_R(dir_idx(1)))
                                         end if
 
                                         #:if not HYPO
@@ -1454,11 +1452,17 @@ contains
                                         #:if not HYPO
                                             ib_fw = .false.
                                             if (ib_flux_wall) then
-                                                if ((ib_markers%sf(${SF('')}$) == 0) .neqv. (ib_markers%sf(${SF(' + 1')}$) == 0)) &
-                                                    & then
+                                                ! an AMR fine slab's markers are ib_markers_fine
+                                                if (ibw_fine) then
+                                                    ib_fw = (ib_markers_fine%sf(${SF('')}$) == 0) &
+                                                             & .neqv. (ib_markers_fine%sf(${SF(' + 1')}$) == 0)
+                                                    fw_o = merge(0, 1, ib_markers_fine%sf(${SF('')}$) /= 0)
+                                                else
+                                                    ib_fw = (ib_markers%sf(${SF('')}$) == 0) .neqv. (ib_markers%sf(${SF(' + 1')}$) &
+                                                             & == 0)
                                                     fw_o = merge(0, 1, ib_markers%sf(${SF('')}$) /= 0)
-                                                    ib_fw = ib_wall_src(ibw_a)%sf(${SF(' + fw_o')}$) > 0._wp
                                                 end if
+                                                if (ib_fw) ib_fw = ib_wall_src(ibw_a)%sf(${SF(' + fw_o')}$) > 0._wp
                                             end if
                                             if (ib_fw) then
                                                 fw_a = real(1 - 2*fw_o, &

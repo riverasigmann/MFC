@@ -26,7 +26,7 @@ module m_ib_patches
     private; public :: s_apply_ib_patches, s_update_ib_rotation_matrix, s_instantiate_STL_models, s_decode_patch_periodicity, &
         & s_encode_patch_periodicity, s_initialize_ib_airfoils, s_get_periodicities, s_get_ib_bound, s_get_ib_aabb, &
         & s_get_neighborhood_idx, s_update_ib_lookup, s_compact_ib_lookup, s_merge_ib_lookup, s_finalize_ib_patches, &
-        & s_get_ib_markers_bbox
+        & s_get_ib_markers_bbox, f_ib_cell_xyz, f_ib_grid_loc
 
     !> lookup arrays for converting global IB indices to local indices
     integer, dimension(num_ib_patches_max_namelist) :: ib_lookup_keys, ib_lookup_vals
@@ -91,8 +91,12 @@ contains
                                 do j = jl, jr
                                     do i = il, ir
                                         ! get coordinate frame centered on IB
-                                        xyz_local(1) = x_cc(i) - center(1); xyz_local(2) = y_cc(j) - center(2)
-                                        xyz_local(3) = z_cc(k) - center(3)
+                                        ! inline, not f_ib_cell_xyz: called here, it makes NVHPC OpenACC mark no cells
+                                        xyz_local(1) = x_cc(i); xyz_local(2) = y_cc(j); xyz_local(3) = z_cc(k)
+                                        if (grid_geometry == 3) then
+                                            xyz_local(2) = y_cc(j)*sin(z_cc(k)); xyz_local(3) = y_cc(j)*cos(z_cc(k))
+                                        end if
+                                        xyz_local = xyz_local - center
                                         ! rotate the frame into the IB's coordinates
                                         xyz_local = matmul(patch_ib(patch_id)%rotation_matrix_inverse, xyz_local)
 
@@ -259,8 +263,12 @@ contains
                                         if (i > ib_box(2, patch_id, xp, yp, zp) .or. j > ib_box(4, patch_id, xp, yp, &
                                             & zp) .or. k > ib_box(6, patch_id, xp, yp, zp)) cycle
                                         ! get coordinate frame centered on IB
-                                        xyz_local(1) = x_cc(i) - center(1); xyz_local(2) = y_cc(j) - center(2)
-                                        xyz_local(3) = z_cc(k) - center(3)
+                                        ! inline, not f_ib_cell_xyz: called here, it makes NVHPC OpenACC mark no cells
+                                        xyz_local(1) = x_cc(i); xyz_local(2) = y_cc(j); xyz_local(3) = z_cc(k)
+                                        if (grid_geometry == 3) then
+                                            xyz_local(2) = y_cc(j)*sin(z_cc(k)); xyz_local(3) = y_cc(j)*cos(z_cc(k))
+                                        end if
+                                        xyz_local = xyz_local - center
                                         ! rotate the frame into the IB's coordinates
                                         xyz_local = matmul(patch_ib(patch_id)%rotation_matrix_inverse, xyz_local)
 
@@ -490,148 +498,11 @@ contains
 
         $:GPU_ROUTINE(parallelism='[seq]')
 
-        integer, intent(in)       :: patch_id
-        real(wp), dimension(3, 3) :: rx, ry, rz  !< x, y and z rotation matrices
-        real(wp), dimension(3, 3) :: rxy, r      !< x then y rotation, and the full rotation
-        real(wp)                  :: angle
-        integer                   :: i, j
+        integer, intent(in) :: patch_id
 
-        ! Element stores and explicit products only: constructors, strided sections and matmul/transpose here cost a device
-        ! allocation (a heap call on AMD, a garbage-sized launch allocation under NVHPC OpenACC)
-        angle = patch_ib(patch_id)%angles(3)
-        rz(1, 1) = cos(angle); rz(1, 2) = -sin(angle); rz(1, 3) = 0._wp
-        rz(2, 1) = sin(angle); rz(2, 2) = cos(angle); rz(2, 3) = 0._wp
-        rz(3, 1) = 0._wp; rz(3, 2) = 0._wp; rz(3, 3) = 1._wp
-
-        if (num_dims == 3) then
-            angle = patch_ib(patch_id)%angles(1)
-            rx(1, 1) = 1._wp; rx(1, 2) = 0._wp; rx(1, 3) = 0._wp
-            rx(2, 1) = 0._wp; rx(2, 2) = cos(angle); rx(2, 3) = -sin(angle)
-            rx(3, 1) = 0._wp; rx(3, 2) = sin(angle); rx(3, 3) = cos(angle)
-
-            angle = patch_ib(patch_id)%angles(2)
-            ry(1, 1) = cos(angle); ry(1, 2) = 0._wp; ry(1, 3) = sin(angle)
-            ry(2, 1) = 0._wp; ry(2, 2) = 1._wp; ry(2, 3) = 0._wp
-            ry(3, 1) = -sin(angle); ry(3, 2) = 0._wp; ry(3, 3) = cos(angle)
-
-            ! r = (rx ry) rz
-            do j = 1, 3
-                do i = 1, 3
-                    rxy(i, j) = rx(i, 1)*ry(1, j) + rx(i, 2)*ry(2, j) + rx(i, 3)*ry(3, j)
-                end do
-            end do
-            do j = 1, 3
-                do i = 1, 3
-                    r(i, j) = rxy(i, 1)*rz(1, j) + rxy(i, 2)*rz(2, j) + rxy(i, 3)*rz(3, j)
-                end do
-            end do
-        else
-            r = rz
-        end if
-
-        ! r is orthogonal, so its inverse is its transpose
-        do j = 1, 3
-            do i = 1, 3
-                patch_ib(patch_id)%rotation_matrix(i, j) = r(i, j)
-                patch_ib(patch_id)%rotation_matrix_inverse(i, j) = r(j, i)
-            end do
-        end do
+        call s_update_patch_rotation_matrix(patch_ib(patch_id))
 
     end subroutine s_update_ib_rotation_matrix
-
-    subroutine s_get_ib_bound(patch, bound)
-
-        $:GPU_ROUTINE(parallelism='[seq]')
-
-        type(ib_patch_parameters), intent(in) :: patch
-        real(wp), intent(out)                 :: bound
-        real(wp), dimension(2)                :: lx, ly, lz
-
-        if (patch%geometry == ib_circle .or. patch%geometry == ib_sphere) then
-            ! circle and sphere geometries
-            bound = patch%radius
-        else if (patch%geometry == ib_rectangle) then
-            bound = 0.5_wp*sqrt(patch%length_x**2 + patch%length_y**2)
-        else if (patch%geometry == ib_airfoil_2d .or. patch%geometry == ib_airfoil_3d) then
-            ! rectangular geometries
-            bound = ib_airfoil(patch%airfoil_id)%c
-        else if (patch%geometry == ib_model_2d) then
-            ! STL model geometry
-            lx(1) = stl_bounding_boxes(patch%model_id, 1, 1)
-            lx(2) = stl_bounding_boxes(patch%model_id, 1, 3)
-            ly(1) = stl_bounding_boxes(patch%model_id, 2, 1)
-            ly(2) = stl_bounding_boxes(patch%model_id, 2, 3)
-
-            bound = 0.5_wp*sqrt((lx(2) - lx(1))**2 + (ly(2) - ly(1))**2)
-        else if (patch%geometry == ib_ellipse) then
-            ! ellipse geometry
-            bound = 0.5_wp*max(patch%length_x, patch%length_y)
-        else if (patch%geometry == ib_ellipsoid) then
-            bound = 0.5_wp*max(patch%length_x, patch%length_y, patch%length_z)
-        else if (patch%geometry == ib_cuboid) then
-            ! cuboid geometries
-            bound = 0.5_wp*sqrt(patch%length_x**2 + patch%length_y**2 + patch%length_z**2)
-        else if (patch%geometry == ib_cylinder) then
-            ! cylinder geometry
-            bound = sqrt(patch%radius**2 + patch%length_x**2)
-        else if (patch%geometry == ib_model_3d) then
-            ! Local-space bounding box extents (min=1, max=2 in the third index)
-            lx(1) = stl_bounding_boxes(patch%model_id, 1, 1) + patch%centroid_offset(1)
-            lx(2) = stl_bounding_boxes(patch%model_id, 1, 3) + patch%centroid_offset(1)
-            ly(1) = stl_bounding_boxes(patch%model_id, 2, 1) + patch%centroid_offset(2)
-            ly(2) = stl_bounding_boxes(patch%model_id, 2, 3) + patch%centroid_offset(2)
-            lz(1) = stl_bounding_boxes(patch%model_id, 3, 1) + patch%centroid_offset(3)
-            lz(2) = stl_bounding_boxes(patch%model_id, 3, 3) + patch%centroid_offset(3)
-
-            bound = 0.5_wp*sqrt((lx(2) - lx(1))**2 + (ly(2) - ly(1))**2 + (lz(2) - lz(1))**2)
-        end if
-
-    end subroutine s_get_ib_bound
-
-    !> World-space axis-aligned bounding box of an IB patch centred at center: an STL model's local box (shifted by centroid_offset)
-    !! rotated corner by corner, the bounding radius for every other geometry.
-    subroutine s_get_ib_aabb(patch, center, bbox_min, bbox_max)
-
-        $:GPU_ROUTINE(parallelism='[seq]')
-
-        type(ib_patch_parameters), intent(in) :: patch
-        real(wp), dimension(3), intent(in)    :: center
-        real(wp), dimension(3), intent(out)   :: bbox_min, bbox_max
-        real(wp), dimension(3)                :: world_corner, local_corner
-        real(wp), dimension(2)                :: lx, ly, lz
-        real(wp)                              :: bound
-        integer                               :: cx, cy, cz
-
-        if (patch%geometry == ib_model_2d .or. patch%geometry == ib_model_3d) then
-            ! local box extents (min = 1, max = 3 in the third index); a 2D model's corners sit at z = 0
-            lx(1) = stl_bounding_boxes(patch%model_id, 1, 1) + patch%centroid_offset(1)
-            lx(2) = stl_bounding_boxes(patch%model_id, 1, 3) + patch%centroid_offset(1)
-            ly(1) = stl_bounding_boxes(patch%model_id, 2, 1) + patch%centroid_offset(2)
-            ly(2) = stl_bounding_boxes(patch%model_id, 2, 3) + patch%centroid_offset(2)
-            lz = 0._wp
-            if (patch%geometry == ib_model_3d) then
-                lz(1) = stl_bounding_boxes(patch%model_id, 3, 1) + patch%centroid_offset(3)
-                lz(2) = stl_bounding_boxes(patch%model_id, 3, 3) + patch%centroid_offset(3)
-            end if
-            bbox_min = 1e12
-            bbox_max = -1e12
-            do cx = 1, 2
-                do cy = 1, 2
-                    do cz = 1, 2
-                        local_corner(1) = lx(cx); local_corner(2) = ly(cy); local_corner(3) = lz(cz)
-                        world_corner = matmul(patch%rotation_matrix, local_corner) + center
-                        bbox_min = min(bbox_min, world_corner)
-                        bbox_max = max(bbox_max, world_corner)
-                    end do
-                end do
-            end do
-        else
-            call s_get_ib_bound(patch, bound)
-            bbox_min = center - bound
-            bbox_max = center + bound
-        end if
-
-    end subroutine s_get_ib_aabb
 
     !> Interior cells (0:m, 0:n, 0:p) that can hold a body marker: the union over every body and periodic image of the boxes
     !! s_apply_ib_patches draws in (s_get_bounding_indices); empty (hi < lo) if no body reaches this rank's frame.
@@ -673,9 +544,27 @@ contains
         real(wp), dimension(3), intent(in)    :: center
         integer, intent(out)                  :: il, ir, jl, jr, kl, kr
         real(wp), dimension(3)                :: bbox_min, bbox_max
+        real(wp)                              :: r_lo, r_hi  !< 3D cylindrical: radial extent of the box
         logical                               :: outside_domain
 
         call s_get_ib_aabb(patch, center, bbox_min, bbox_max)
+
+        ! 3D cylindrical: the Cartesian box spans |r| in [r_lo, r_hi] (a halo row below the axis holds |r| = -y_cc) and any theta
+        if (grid_geometry == 3) then
+            r_hi = sqrt(max(bbox_min(2)**2, bbox_max(2)**2) + max(bbox_min(3)**2, bbox_max(3)**2))
+            r_lo = sqrt(max(bbox_min(2), -bbox_max(2), 0._wp)**2 + max(bbox_min(3), -bbox_max(3), 0._wp)**2)
+            if (bbox_min(1) > x_cc(m + buff_size) .or. bbox_max(1) < x_cc(-buff_size) .or. r_lo > y_cc(n + buff_size)) then
+                il = 1; ir = 0; jl = 1; jr = 0; kl = 1; kr = 0
+                return
+            end if
+            il = -buff_size; ir = m + buff_size
+            jl = -buff_size; jr = n + buff_size
+            call get_indices_from_bounds(bbox_min(1), bbox_max(1), x_cc, il, ir)
+            call get_indices_from_bounds(r_lo, r_hi, y_cc, jl, jr)
+            if (r_lo < -y_cc(-buff_size)) jl = -buff_size
+            kl = -buff_size; kr = p + buff_size
+            return
+        end if
 
         ! completely skip patches whose bounding box does not overlap this rank's domain
         ! Markers cover the full halo: image-point stencils of ghost points near a rank boundary read markers up to
@@ -745,6 +634,33 @@ contains
         right_index = itr_right
 
     end subroutine get_indices_from_bounds
+
+    !> Cartesian position of cell (i, j, k)'s centre; 3D cylindrical (x, r, theta) cells through f_cyl_to_cart, 2D at z = 0
+    function f_ib_cell_xyz(i, j, k) result(xyz)
+
+        $:GPU_ROUTINE(function_name='f_ib_cell_xyz', parallelism='[seq]', cray_inline=True)
+        integer, intent(in)    :: i, j, k
+        real(wp), dimension(3) :: xyz
+
+        xyz(1) = x_cc(i); xyz(2) = y_cc(j); xyz(3) = 0._wp
+        if (p > 0) xyz(3) = z_cc(k)
+        if (grid_geometry == 3) xyz = f_cyl_to_cart(xyz)
+
+    end function f_ib_cell_xyz
+
+    !> Grid coordinates of the Cartesian point xyz, the inverse of f_ib_cell_xyz: 3D cylindrical (x, r, theta), theta in the
+    !! domain's [0, 2 pi) (every rank holds the full turn; a stencil reaching across the axis reads the rows below it, s_axis);
+    !! elsewhere xyz itself
+    function f_ib_grid_loc(xyz) result(loc)
+
+        $:GPU_ROUTINE(function_name='f_ib_grid_loc', parallelism='[seq]', cray_inline=True)
+        real(wp), dimension(3), intent(in) :: xyz
+        real(wp), dimension(3)             :: loc
+
+        loc = xyz
+        if (grid_geometry == 3) loc = f_cart_to_cyl(xyz)
+
+    end function f_ib_grid_loc
 
     !> Encode the patch ID with a unique offset containing periodicity information
     subroutine s_encode_patch_periodicity(patch_id, x_periodicity, y_periodicity, z_periodicity, encoded_patch_id)
@@ -940,8 +856,13 @@ contains
             end if
         #:endfor
 
+        ! 3D cylindrical: bodies are placed in Cartesian space, where theta wraps by itself
+        if (grid_geometry == 3) then
+            yp_lower = 0; yp_upper = 0
+        end if
+
         ! z only if 3D
-        if (present(zp_lower) .and. num_dims == 3) then
+        if (present(zp_lower) .and. num_dims == 3 .and. grid_geometry /= 3) then
             if (ib_bc_z%beg == BC_PERIODIC) then
                 zp_lower = -1
                 zp_upper = 1

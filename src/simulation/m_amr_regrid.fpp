@@ -14,12 +14,13 @@ module m_amr_regrid
 
     use m_derived_types
     use m_global_parameters
+    use m_amr_cyl, only: amr_axis_bc, amr_cyl3
     use m_constants, only: mapCells
     use m_mpi_proxy, only: s_mpi_abort
     use m_mpi_common, only: s_mpi_allreduce_min, s_mpi_allreduce_max
     use m_amr_wave
     use m_amr_state, only: amr_band_migrate, s_amr_lag_bbox_local, lag_amr_on, amr_mig_sq, amr_mig_rq, s_amr_size_int, &
-        & f_amr_level_pad
+        & f_amr_level_pad, amr_dom_bc
     use m_phase_timing
     use m_amr_cluster, only: s_amr_cluster
     use m_amr_nest, only: s_amr_regrid_nest_children, f_amr_boxes_compatible, f_amr_nested, s_amr_tag_base
@@ -384,6 +385,16 @@ contains
         tg_lo = merge(merge(1, 0, sidx == 0), 0, amr_dim)
         tg_hi = merge(merge(amr_ext - 1, amr_ext, sidx + amr_ext == [m_glb, n_glb, p_glb]), 0, amr_dim)
         call s_amr_tag_base(q_cons_base, tg_lo, tg_hi, tag_grid)
+        ! 3D cylindrical: blocks span the whole azimuth, so a column tagged at any theta is tagged, once (at theta row 0);
+        ! s_amr_regrid_shape_boxes widens the boxes to the azimuth
+        if (amr_cyl3) then
+            do cj = tg_lo(2), tg_hi(2)
+                do ci = tg_lo(1), tg_hi(1)
+                    tag_grid(ci, cj, 0) = any(tag_grid(ci, cj,tg_lo(3):tg_hi(3)))
+                    tag_grid(ci, cj,1:) = .false.
+                end do
+            end do
+        end if
         ! a cloud kept off the blocks (not lag_amr_on) stays coarse: lag_supp_on is set only then
         if (.not. euler_lagrange) return
         do ck = tg_lo(3), tg_hi(3)
@@ -716,13 +727,25 @@ contains
         type(t_box), allocatable, intent(inout) :: boxes(:)
         integer, intent(inout)                  :: nboxes
         type(t_box), allocatable                :: tiled(:)
-        integer                                 :: lo(3), hi(3), k, kk, ntl, capt, pad, tc(3)
+        integer                                 :: lo(3), hi(3), k, kk, ntl, capt, pad, tc(3), d, nglb(3)
 
         pad = f_amr_level_pad(1)
+        nglb = [m_glb, n_glb, p_glb]
         k = 0
         do kk = 1, nboxes
             lo = merge(max(boxes(kk)%lo - pad, buff_size), 0, amr_dim)
             hi = merge(min(boxes(kk)%hi + pad, [m_glb, n_glb, p_glb] - buff_size), 0, amr_dim)
+            ! axisymmetric: a box reaching the axis margin rests on the axis (its ghosts there mirror the block)
+            if (amr_axis_bc /= 0 .and. boxes(kk)%lo(2) - pad < buff_size) lo(2) = 0
+            ! likewise a box reaching the margin of a domain face it may touch (amr_dom_bc) rests on it
+            do d = 1, num_dims
+                if (amr_dom_bc(d, 1) /= 0 .and. boxes(kk)%lo(d) - pad < buff_size) lo(d) = 0
+                if (amr_dom_bc(d, 2) /= 0 .and. boxes(kk)%hi(d) + pad > nglb(d) - buff_size) hi(d) = nglb(d)
+            end do
+            ! 3D cylindrical: the whole azimuth
+            if (amr_cyl3) then
+                lo(3) = 0; hi(3) = p_glb
+            end if
             ! the cloud is coarse-grid only; clipping only shrinks, so boxes stay disjoint
             call s_amr_clip_box_clear(lo, hi)
             if (any(hi < lo)) cycle  ! confined to the domain margin

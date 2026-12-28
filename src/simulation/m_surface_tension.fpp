@@ -22,7 +22,7 @@ module m_surface_tension
 
     private; public :: s_initialize_surface_tension_module, s_compute_capillary_source_flux, s_get_capillary, &
         & s_compute_capillary_axis_source, s_compute_capillary_hoop_source, s_compute_capillary_work, &
-        & s_finalize_surface_tension_module, f_capillary_face_mom, f_csf_face_kappa, s_compute_csf_source, csf_pc_face
+        & s_finalize_surface_tension_module, f_capillary_face_mom, f_csf_face_kappa, s_compute_csf_source, csf_pc_face, csf_flux
 
     !> @name color function gradient components and magnitude
     !> @{
@@ -45,6 +45,8 @@ module m_surface_tension
     type(scalar_field)                            :: csf_pc_face
     !> @}
     $:GPU_DECLARE(create='[csf_cs, csf_kappa_raw, csf_kappa, csf_pc_face]')
+    !> Balanced-force model in the HLLC flux. With proj_method it acts on faces in m_projection instead.
+    logical               :: csf_flux
     integer, parameter    :: csf_smooth_passes = 2  !< (1, 2, 1) filter passes on the colour function before its normals
     integer, parameter    :: csf_avg_rad = 1        !< half-width of the |grad c|-weighted curvature average
     type(int_bounds_info) :: is1, is2, is3, iv
@@ -56,6 +58,8 @@ contains
     impure subroutine s_initialize_surface_tension_module
 
         integer :: j
+
+        csf_flux = surface_tension_model == surface_tension_model_csf .and. .not. proj_method
 
         @:ALLOCATE(c_divs(1:num_dims + 1))
 
@@ -70,7 +74,7 @@ contains
         @:ALLOCATE(gR_x(idwbuff_alloc(1)%beg:idwbuff_alloc(1)%end, idwbuff_alloc(2)%beg:idwbuff_alloc(2)%end, &
                    & idwbuff_alloc(3)%beg:idwbuff_alloc(3)%end, num_dims + 1))
 
-        if (surface_tension_model == surface_tension_model_csf .or. curvature_cap > 0._wp) then
+        if (csf_flux .or. curvature_cap > 0._wp) then
             @:ALLOCATE(csf_cs(1:1), csf_kappa_raw(1:1), csf_kappa(1:1))
             @:ALLOCATE(csf_cs(1)%sf(idwbuff_alloc(1)%beg:idwbuff_alloc(1)%end, idwbuff_alloc(2)%beg:idwbuff_alloc(2)%end, &
                        & idwbuff_alloc(3)%beg:idwbuff_alloc(3)%end))
@@ -82,7 +86,7 @@ contains
                        & idwbuff_alloc(3)%beg:idwbuff_alloc(3)%end))
             @:ACC_SETUP_SFs(csf_kappa(1))
         end if
-        if (surface_tension_model == surface_tension_model_csf) then
+        if (csf_flux) then
             @:ALLOCATE(csf_pc_face%sf(idwbuff_alloc(1)%beg:idwbuff_alloc(1)%end, idwbuff_alloc(2)%beg:idwbuff_alloc(2)%end, &
                        & idwbuff_alloc(3)%beg:idwbuff_alloc(3)%end))
             @:ACC_SETUP_SFs(csf_pc_face)
@@ -98,7 +102,7 @@ contains
         $:GPU_ROUTINE(function_name='s_compute_capillary_stress_tensor', parallelism='[seq]', cray_inline=True)
 
         real(wp), intent(in) :: sigma_c, w1, w2, w3, normW
-        #:if not MFC_CASE_OPTIMIZATION and USING_AMD
+        #:if not MFC_CASE_OPTIMIZATION and FIXED_BOUNDS
             real(wp), dimension(num_dims_max, num_dims_max), intent(inout) :: Omega
         #:else
             real(wp), dimension(num_dims, num_dims), intent(inout) :: Omega
@@ -193,136 +197,71 @@ contains
     end function f_capillary_face_mom
 
     !> Capillary momentum flux Omega (Schmidmayer et al. JCP 2017) on the faces normal to id. Its work enters the energy as a
-    !! source, in s_compute_capillary_work.
+    !! source, in s_compute_capillary_work. One kernel for the three directions: with one kernel per direction in this routine,
+    !! NVHPC 25.5 -mp crashes (fort2 signal 11 in its store-to-load forwarding pass).
     subroutine s_compute_capillary_source_flux(id, isx, isy, isz)
 
         integer, intent(in)               :: id
         type(int_bounds_info), intent(in) :: isx, isy, isz
 
-        #:if not MFC_CASE_OPTIMIZATION and USING_AMD
+        #:if not MFC_CASE_OPTIMIZATION and FIXED_BOUNDS
             real(wp), dimension(num_dims_max, num_dims_max) :: Omega
         #:else
             real(wp), dimension(num_dims, num_dims) :: Omega
         #:endif
         real(wp) :: w1L, w1R, w2L, w2R, w3L, w3R, w1, w2, w3
         real(wp) :: normWL, normWR, normW, t
-        integer  :: j, k, l, i
+        integer  :: j, k, l, i, dj, dk, dl
 
-        if (id == 1) then
-            $:GPU_PARALLEL_LOOP(collapse=3, private='[Omega, w1L, w2L, w3L, w1R, w2R, w3R, w1, w2, w3, normWL, normWR, normW]')
-            do l = isz%beg, isz%end
-                do k = isy%beg, isy%end
-                    do j = isx%beg, isx%end
-                        w1L = gL_x(j, k, l, 1)
-                        w2L = gL_x(j, k, l, 2)
-                        w3L = 0._wp
-                        if (p > 0) w3L = gL_x(j, k, l, 3)
+        ! Offset of the right state of the face, along id
+        dj = 0; dk = 0; dl = 0
+        if (id == 1) dj = 1
+        if (id == 2) dk = 1
+        if (id == 3) dl = 1
 
-                        w1R = gR_x(j + 1, k, l, 1)
-                        w2R = gR_x(j + 1, k, l, 2)
-                        w3R = 0._wp
-                        if (p > 0) w3R = gR_x(j + 1, k, l, 3)
+        ! The 3D cylindrical axis cell takes the radial face flux in face form
+        if (id == 2 .and. p > 0) call s_split_axis_flux(-1._wp)
 
-                        normWL = gL_x(j, k, l, num_dims + 1)
-                        normWR = gR_x(j + 1, k, l, num_dims + 1)
+        $:GPU_PARALLEL_LOOP(collapse=3, private='[Omega, w1L, w2L, w3L, w1R, w2R, w3R, w1, w2, w3, normWL, normWR, normW, t]', &
+                            & copyin='[id, dj, dk, dl]')
+        do l = isz%beg, isz%end
+            do k = isy%beg, isy%end
+                do j = isx%beg, isx%end
+                    w1L = gL_x(j, k, l, 1)
+                    w2L = gL_x(j, k, l, 2)
+                    w3L = 0._wp
+                    if (p > 0) w3L = gL_x(j, k, l, 3)
 
-                        w1 = (w1L + w1R)/2._wp
-                        w2 = (w2L + w2R)/2._wp
-                        w3 = (w3L + w3R)/2._wp
-                        normW = (normWL + normWR)/2._wp
+                    w1R = gR_x(j + dj, k + dk, l + dl, 1)
+                    w2R = gR_x(j + dj, k + dk, l + dl, 2)
+                    w3R = 0._wp
+                    if (p > 0) w3R = gR_x(j + dj, k + dk, l + dl, 3)
 
-                        if (normW > capillary_cutoff) then
-                            call s_compute_capillary_stress_tensor(sigma, w1, w2, w3, normW, Omega)
+                    normWL = gL_x(j, k, l, num_dims + 1)
+                    normWR = gR_x(j + dj, k + dk, l + dl, num_dims + 1)
 
-                            do i = 1, num_dims
-                                flux_src_rs_vf(j, k, l, eqn_idx%mom%beg + i - 1) = flux_src_rs_vf(j, k, l, &
-                                               & eqn_idx%mom%beg + i - 1) + Omega(1, i)
-                            end do
-                        end if
-                    end do
+                    t = 0.5_wp
+                    if (id == 2) t = f_face_wt_y(k)
+                    w1 = (1._wp - t)*w1L + t*w1R
+                    w2 = (1._wp - t)*w2L + t*w2R
+                    w3 = (1._wp - t)*w3L + t*w3R
+                    normW = (1._wp - t)*normWL + t*normWR
+
+                    if (normW > capillary_cutoff) then
+                        call s_compute_capillary_stress_tensor(sigma, w1, w2, w3, normW, Omega)
+
+                        $:GPU_LOOP(parallelism='[seq]')
+                        do i = 1, num_dims
+                            flux_src_rs_vf(j, k, l, eqn_idx%mom%beg + i - 1) = flux_src_rs_vf(j, k, l, &
+                                           & eqn_idx%mom%beg + i - 1) + Omega(id, i)
+                        end do
+                    end if
                 end do
             end do
-            $:END_GPU_PARALLEL_LOOP()
-        else if (id == 2) then
-            #:if not MFC_CASE_OPTIMIZATION or num_dims > 1
-                ! The 3D cylindrical axis cell takes this face flux in face form
-                if (p > 0) call s_split_axis_flux(-1._wp)
-                $:GPU_PARALLEL_LOOP(collapse=3, &
-                                    & private='[Omega, w1L, w2L, w3L, w1R, w2R, w3R, w1, w2, w3, normWL, normWR, normW, t]')
-                do l = isz%beg, isz%end
-                    do k = isy%beg, isy%end
-                        do j = isx%beg, isx%end
-                            w1L = gL_x(j, k, l, 1)
-                            w2L = gL_x(j, k, l, 2)
-                            w3L = 0._wp
-                            if (p > 0) w3L = gL_x(j, k, l, 3)
+        end do
+        $:END_GPU_PARALLEL_LOOP()
 
-                            w1R = gR_x(j, k + 1, l, 1)
-                            w2R = gR_x(j, k + 1, l, 2)
-                            w3R = 0._wp
-                            if (p > 0) w3R = gR_x(j, k + 1, l, 3)
-
-                            normWL = gL_x(j, k, l, num_dims + 1)
-                            normWR = gR_x(j, k + 1, l, num_dims + 1)
-
-                            t = f_face_wt_y(k)
-                            w1 = (1._wp - t)*w1L + t*w1R
-                            w2 = (1._wp - t)*w2L + t*w2R
-                            w3 = (1._wp - t)*w3L + t*w3R
-                            normW = (1._wp - t)*normWL + t*normWR
-
-                            if (normW > capillary_cutoff) then
-                                call s_compute_capillary_stress_tensor(sigma, w1, w2, w3, normW, Omega)
-
-                                do i = 1, num_dims
-                                    flux_src_rs_vf(j, k, l, eqn_idx%mom%beg + i - 1) = flux_src_rs_vf(j, k, l, &
-                                                   & eqn_idx%mom%beg + i - 1) + Omega(2, i)
-                                end do
-                            end if
-                        end do
-                    end do
-                end do
-                $:END_GPU_PARALLEL_LOOP()
-                if (p > 0) call s_split_axis_flux(1._wp)
-            #:endif
-        else if (id == 3) then
-            #:if not MFC_CASE_OPTIMIZATION or num_dims > 2
-                $:GPU_PARALLEL_LOOP(collapse=3, private='[Omega, w1L, w2L, w3L, w1R, w2R, w3R, w1, w2, w3, normWL, normWR, normW]')
-                do l = isz%beg, isz%end
-                    do k = isy%beg, isy%end
-                        do j = isx%beg, isx%end
-                            w1L = gL_x(j, k, l, 1)
-                            w2L = gL_x(j, k, l, 2)
-                            w3L = 0._wp
-                            if (p > 0) w3L = gL_x(j, k, l, 3)
-
-                            w1R = gR_x(j, k, l + 1, 1)
-                            w2R = gR_x(j, k, l + 1, 2)
-                            w3R = 0._wp
-                            if (p > 0) w3R = gR_x(j, k, l + 1, 3)
-
-                            normWL = gL_x(j, k, l, num_dims + 1)
-                            normWR = gR_x(j, k, l + 1, num_dims + 1)
-
-                            w1 = (w1L + w1R)/2._wp
-                            w2 = (w2L + w2R)/2._wp
-                            w3 = (w3L + w3R)/2._wp
-                            normW = (normWL + normWR)/2._wp
-
-                            if (normW > capillary_cutoff) then
-                                call s_compute_capillary_stress_tensor(sigma, w1, w2, w3, normW, Omega)
-
-                                do i = 1, num_dims
-                                    flux_src_rs_vf(j, k, l, eqn_idx%mom%beg + i - 1) = flux_src_rs_vf(j, k, l, &
-                                                   & eqn_idx%mom%beg + i - 1) + Omega(3, i)
-                                end do
-                            end if
-                        end do
-                    end do
-                end do
-                $:END_GPU_PARALLEL_LOOP()
-            #:endif
-        end if
+        if (id == 2 .and. p > 0) call s_split_axis_flux(1._wp)
 
     end subroutine s_compute_capillary_source_flux
 
@@ -334,7 +273,7 @@ contains
         type(scalar_field), dimension(sys_size), intent(in)    :: q_prim_vf
         type(scalar_field), dimension(sys_size), intent(inout) :: rhs_vf
 
-        #:if not MFC_CASE_OPTIMIZATION and USING_AMD
+        #:if not MFC_CASE_OPTIMIZATION and FIXED_BOUNDS
             real(wp), dimension(num_dims_max, num_dims_max) :: Omega
         #:else
             real(wp), dimension(num_dims, num_dims) :: Omega
@@ -390,7 +329,7 @@ contains
         ! (s_compute_additional_physics_rhs, idir == 2).
 
         k_beg = 0
-        if ((.not. amr_in_fine_advance) .and. (bc_y%beg == BC_REFLECTIVE .or. bc_y%beg == BC_AXIS)) k_beg = 1
+        if (bc_y%beg == BC_REFLECTIVE .or. bc_y%beg == BC_AXIS) k_beg = 1
 
         $:GPU_PARALLEL_LOOP(collapse=3, private='[normW, hoop, t]')
         do l = 0, p
@@ -831,7 +770,7 @@ contains
 
         iv%beg = 1; iv%end = num_dims + 1
 
-        if (surface_tension_model == surface_tension_model_csf) then
+        if (csf_flux) then
             call s_compute_csf_curvature(q_prim_vf, bc_type)
             return
         end if
@@ -879,11 +818,11 @@ contains
 
         @:DEALLOCATE(gL_x, gR_x)
 
-        if (surface_tension_model == surface_tension_model_csf .or. curvature_cap > 0._wp) then
+        if (csf_flux .or. curvature_cap > 0._wp) then
             @:DEALLOCATE(csf_cs(1)%sf, csf_kappa_raw(1)%sf, csf_kappa(1)%sf)
             @:DEALLOCATE(csf_cs, csf_kappa_raw, csf_kappa)
         end if
-        if (surface_tension_model == surface_tension_model_csf) then
+        if (csf_flux) then
             @:DEALLOCATE(csf_pc_face%sf)
         end if
 

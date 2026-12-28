@@ -32,12 +32,13 @@ module m_time_steppers
     use m_nvtx
     use m_thermochem, only: num_species
     use m_body_forces
+    use m_projection, only: s_projection_apply, s_projection_dt_begin
     use m_stage_hooks, only: s_stage_hooks_pre_ib, s_stage_hooks_post_ib
     use m_derived_variables
     use m_constants, only: model_eqns_6eq, time_stepper_rk1, time_stepper_rk2, time_stepper_rk3, dflt_T_guess
     use m_amr_stage, only: s_amr_stage_begin, s_amr_stage_fine, s_amr_step_fold, s_amr_subcycle_fine, s_amr_split_fine, &
         & s_amr_igr_keep_sigma
-    use m_amr_advance, only: s_amr_fine_stage_ib, s_amr_ib_mass
+    use m_amr_advance, only: s_amr_fine_stage_ib, s_amr_ib_mass, f_amr_wall_column_dt
     use m_amr_state, only: amr_q0, amr_q0s
     use m_amr_registers, only: s_amr_set_rk_table
 
@@ -614,6 +615,8 @@ contains
                 $:END_GPU_PARALLEL_LOOP()
             end if
 
+            if (proj_method) call s_projection_apply(q_cons_ts(1)%vf, bc_type, pb_ts(1)%sf, mv_ts(1)%sf, q_T_sf, rk_coef(s,:), s)
+
             call s_stage_hooks_pre_ib(q_cons_ts(1)%vf, q_prim_vf, rhs_vf, rk_coef(s, 3)*dt/rk_coef(s, 4), .false., q_T_sf)
 
             if (ib) then
@@ -636,11 +639,7 @@ contains
                 ! update the ghost fluid properties point values based on IB state
                 call s_ibm_correct_state(q_cons_ts(1)%vf, q_prim_vf, pb_ts(1)%sf, mv_ts(1)%sf, 0)
 
-                ! Wall columns advance once per step, from the first stage's RHS state, and set each stage's conduction temperature
-                if (ib_wall_col) then
-                    if (s == 1) call s_ibm_advance_wall_columns(q_cons_ts(1)%vf, q_prim_vf, q_T_sf, dt)
-                    call s_wall_column_tcond(q_cons_ts(1)%vf, q_prim_vf, q_T_sf)
-                end if
+                call s_ibm_wall_columns(q_cons_ts(1)%vf, q_prim_vf, q_T_sf, s)
             end if
 
             call s_stage_hooks_post_ib(q_cons_ts(1)%vf, 0)
@@ -770,7 +769,7 @@ contains
         real(wp)                                      :: dt_prev
         real(wp)                                      :: rho  !< Cell-avg. density
 
-        #:if not MFC_CASE_OPTIMIZATION and USING_AMD
+        #:if not MFC_CASE_OPTIMIZATION and FIXED_BOUNDS
             real(wp), dimension(num_dims_max)       :: vel               !< Cell-avg. velocity
             real(wp), dimension(amd_num_fluids_max) :: alpha, alpha_rho  !< Cell-avg. volume fraction, partial density
         #:else
@@ -792,6 +791,9 @@ contains
         real(wp), dimension(num_species) :: Ys       !< Cell mass fractions, for chem_params%transport_dt
         real(wp), dimension(2) :: Re_chem            !< Transport-limited Reynolds numbers, for chem_params%transport_dt
         real(wp) :: T_cell                           !< Cell temperature, passed as a scalar (array elements are misaddressed)
+        logical :: proj_ac                           !< The projection's seeding step: keep the acoustic limit
+        real(wp) :: c_dt                             !< Sound speed that limits dt
+        real(wp) :: proj_c_div                       !< Its divisor of c: 1, or the projection's, 0 to drop it
         logical :: is_fluid_cell                     !< Cell lies outside every immersed boundary
         integer :: bad_cell                          !< 1 + linear index of a fluid cell with no valid dt, 0 if none
         integer :: j, k, l                           !< Generic loop iterators
@@ -802,7 +804,10 @@ contains
         end if
 
         dt_prev = dt
+        proj_ac = .false.
+        proj_c_div = 1._wp
         icfl_dt_local = huge(1.0_wp)
+        if (proj_method) call s_projection_dt_begin(proj_c_div, proj_ac, icfl_dt_local)
         vcfl_dt_local = huge(1.0_wp)
         ccfl_dt_local = huge(1.0_wp)
         tcfl_dt_local = huge(1.0_wp)
@@ -814,7 +819,7 @@ contains
             if (amr .eqv. ${'.true.' if ON_AMR else '.false.'}$) then
                 $:GPU_PARALLEL_LOOP(collapse=3, firstprivate=('[pw1, pw2, pw3]' if ON_AMR else None), private='[vel, alpha, &
                                     & alpha_rho, Re, Dth, rho, vel_sum, pres, gamma, pi_inf, c, qv, fl, max_dt, is_fluid_cell, &
-                                    & Ys, Re_chem, T_cell' + (', rf' if ON_AMR else '') + ']', reduction='[[icfl_dt_local, &
+                                    & c_dt, Ys, Re_chem, T_cell' + (', rf' if ON_AMR else '') + ']', reduction='[[icfl_dt_local, &
                                     & vcfl_dt_local, ccfl_dt_local, tcfl_dt_local], [bad_cell]]', reductionOp='[min, max]')
                 do l = 0, p
                     do k = 0, n
@@ -831,10 +836,18 @@ contains
                                 else
                                     call s_compute_cell_state(q_prim_vf, pres, rho, gamma, pi_inf, Re, alpha, alpha_rho, vel, &
                                                               & vel_sum, qv, j, k, l)
+                                    call s_compute_cfl_gamma(q_prim_vf, j, k, l, pres, rho, gamma)
                                 end if
 
-                                ! Compute mixture sound speed
+                                ! Compute mixture sound speed; the projection solves the acoustics implicitly and scales it.
+                                ! Scaled into c_dt, not in place: NVHPC reads c = c/x as a product reduction on c, private or
+                                ! not, and then drops the min reductions on the inviscid and capillary candidates
                                 call s_compute_speed_of_sound(pres, rho, gamma, pi_inf, alpha, c, alpha_rho)
+                                if (proj_c_div > 0._wp) then
+                                    c_dt = c/proj_c_div
+                                else
+                                    c_dt = 0._wp
+                                end if
 
                                 if (any_non_newtonian) then
                                     Re(1) = 0._wp
@@ -865,10 +878,14 @@ contains
                                 end if
 
                                 call s_compute_cell_diffusivity(alpha, alpha_rho, Dth)
-                                call s_compute_dt_from_cfl(vel, c, max_dt, rho, Re, alpha, alpha_rho, Dth, j, k, l)
+                                call s_compute_dt_from_cfl(vel, c_dt, max_dt, rho, Re, alpha, alpha_rho, Dth, j, k, l)
                                 #:if ON_AMR
                                     rf = amr_cfl_rf(j, k, l)
                                     max_dt(1) = max_dt(1)/rf**pw1
+                                    ! 3D cylindrical: the fine rings' own azimuthal widths (a subcycled level also takes dt/rf)
+                                    if (grid_geometry == 3 .and. rf > 1._wp) then
+                                        max_dt(1) = cfl_target*f_amr_cyl3_fine_tlim(vel, c, j, k, l, rf)*rf**(1._wp - pw1)
+                                    end if
                                     max_dt(2) = max_dt(2)/rf**pw2
                                     max_dt(3) = max_dt(3)/rf**pw3
                                     max_dt(4) = max_dt(4)/rf**pw2
@@ -906,6 +923,7 @@ contains
         dt_candidates_loc(5) = coll_dt_local
         dt_candidates_loc(6) = huge(1.0_wp)
         if (ib_wall_col) dt_candidates_loc(6) = f_wall_column_dt(q_prim_vf, q_T_sf)
+        if (ib_wall_col .and. amr) dt_candidates_loc(6) = min(dt_candidates_loc(6), f_amr_wall_column_dt())
 
         if (num_procs == 1) then
             dt_candidates_glb = dt_candidates_loc
@@ -928,7 +946,7 @@ contains
         end if
 
         ! limit how much the time step can grow relative to the previous step
-        if (ramp_ratio > 0._wp .and. dt_prev > 0._wp .and. ramp_ratio*dt_prev < dt) then
+        if (ramp_ratio > 0._wp .and. dt_prev > 0._wp .and. .not. proj_ac .and. ramp_ratio*dt_prev < dt) then
             dt = ramp_ratio*dt_prev
             dt_limiter = 'RAMP'
         end if

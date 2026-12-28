@@ -313,6 +313,9 @@ module m_global_parameters
     $:GPU_DECLARE(create='[t_rhs, pb_ts, mv_ts]')
     $:GPU_DECLARE(create='[amr_npb, amr_nst]')
 
+    integer  :: proj_pcg_iters = 0    !< Pressure-solve iterations of the last time step, summed over its stages
+    real(wp) :: proj_pcg_res = 0._wp  !< Largest final pressure-solve residual of the last time step, relative to its initial one
+
     !> @name lagrangian subgrid bubble parameters
     !> lag_params: auto-generated in generated_decls.fpp
     !> @{!
@@ -518,7 +521,7 @@ contains
         ! Simulation algorithm parameters (sim-specific)
         mpp_lim = .false.
         time_stepper = dflt_int
-        muscl_eps = dflt_real
+        muscl_char = .false.
         weno_eps = dflt_real
         teno_CT = dflt_real
         mp_weno = .false.
@@ -551,6 +554,19 @@ contains
         num_igr_iters = dflt_num_igr_iters
         num_igr_warm_start_iters = dflt_num_igr_warm_start_iters
         alf_factor = dflt_alf_factor
+        proj_method = .false.
+        proj_tol = 1.e-6_wp
+        proj_max_iters = 100
+        proj_max_acfl = 0._wp
+        proj_mg_omega = 1.8_wp
+        proj_mg_sweeps = 2
+        proj_mg_kcycle = -1
+        proj_mg_k_ranks = 1024
+        proj_mg_bottom = -1
+        proj_mg_cg_ranks = 8192
+        proj_mg_trunc = 1._wp
+        proj_lag_corr = 1
+        proj_woods_modulus = .false.
 
         #:if not MFC_CASE_OPTIMIZATION
             mapped_weno = .false.
@@ -671,6 +687,7 @@ contains
         particle_params%qs_force = dflt_int
         particle_params%qs_fluct_force = .false.
         particle_params%pressure_gradient_force = .false.
+        particle_params%load_balance = .false.
         particle_params%added_mass_force = dflt_int
         particle_params%mu_ref = dflt_real
         particle_params%suth = dflt_real
@@ -831,6 +848,7 @@ contains
             bc_${dir}$%vel_in_ramp = 0._wp
             bc_${dir}$%vel_in_t0 = 0._wp
             bc_${dir}$%vel_in_frac0 = 0._wp
+            bc_${dir}$%pres_out = dflt_real
         #:endfor
 
         ! Lagrangian subgrid bubble model
@@ -885,15 +903,23 @@ contains
             particle_cloud(i)%num_particles = 0
             particle_cloud(i)%radius = dflt_real
             particle_cloud(i)%mass = dflt_real
+            particle_cloud(i)%density = dflt_real
+            particle_cloud(i)%radius_sigma = dflt_real
+            particle_cloud(i)%radius_min = dflt_real
+            particle_cloud(i)%radius_max = dflt_real
+            particle_cloud(i)%radius_ratio(:) = 1._wp
+            particle_cloud(i)%radius_fraction(:) = 0._wp
             particle_cloud(i)%min_spacing = 0._wp
             particle_cloud(i)%shell_inner_radius = dflt_real
             particle_cloud(i)%shell_outer_radius = dflt_real
             particle_cloud(i)%moving_ibm = 0
             particle_cloud(i)%seed = 0
-            particle_cloud(i)%cloud_geometry = 1
+            particle_cloud(i)%particle_type = PARTICLE_TYPE_IB
+            particle_cloud(i)%cloud_geometry = GEOMETRY_BOX
             particle_cloud(i)%shell_axis = 3
             particle_cloud(i)%packing_method = dflt_int
             particle_cloud(i)%periodic = 0
+            particle_cloud(i)%pdf = 1._wp
         end do
 
         do i = 1, num_ib_patches_max_namelist
@@ -999,15 +1025,6 @@ contains
             $:GPU_UPDATE(device='[num_dims, num_vels, num_fluids]')
             $:GPU_UPDATE(device='[igr, igr_order, igr_iter_solver]')
         #:endif
-
-        ! muscl_eps: use per-limiter defaults when user did not set it
-        if (f_is_default(muscl_eps)) then
-            if (muscl_lim <= 2) then
-                muscl_eps = 1e-9_wp  ! minmod, MC
-            else
-                muscl_eps = 1e-6_wp  ! Van Albada, Van Leer, SUPERBEE
-            end if
-        end if
 
         ! Initialize counts: viscous fluids, surface-tension interfaces, curvature interfaces
         Re_size = 0
@@ -1211,6 +1228,8 @@ contains
         end if
 
         if (amr) then
+            ! axisymmetric: each block advances alone, since its radial coordinates, WENO weights and axis rows are its own
+            if (cyl_coord) amr_bat_lim = 1
             ! the batched fine advance runs one s_compute_rhs over up to amr_bat_lim same-extent blocks stacked along the last
             ! active dimension, each with its ghost shell: the scratch must hold that slab. A block is bounded by amr_maxc_fit
             ! (m_amr): this rank's half-extent bounds it only without amr_max_grid_size, which caps the global half-extent.
@@ -1225,6 +1244,8 @@ contains
                 cap = (cap + 1)/amr_ref_ratio
                 if (amr_max_grid_size > 0) cap = min(cap, amr_max_grid_size)
                 if (ib .and. amr_regrid_int == 0) cap = max(cap, amr_block_end(sd) - amr_block_beg(sd) + 1)
+                ! 3D cylindrical: a block spans the whole azimuth (one rank holds it: num_procs_z = 1)
+                if (cyl_coord .and. p > 0) cap = max(cap, p + 1)
                 idwbuff_alloc(sd)%end = max(idwbuff_alloc(sd)%end, amr_bat_lim*(amr_ref_ratio*cap + 2*buff_size) - buff_size - 1)
             end block
         end if
@@ -1249,6 +1270,7 @@ contains
         else
             grid_geometry = 3
         end if
+        $:GPU_UPDATE(device='[grid_geometry]')
 
         ! nc_iface_vel: use_nc_iface_vel enables a second export channel. Use it when the Riemann solver must expose interface
         ! velocities beyond what flux_src already provides:
@@ -1288,7 +1310,7 @@ contains
         #:endif
 
         $:GPU_UPDATE(device='[int_comp, ic_eps, ic_beta]')
-        $:GPU_UPDATE(device='[muscl_eps]')
+        $:GPU_UPDATE(device='[muscl_char]')
         $:GPU_UPDATE(device='[dir_idx, dir_flg, dir_idx_tau, stress_perm]')
 
         $:GPU_UPDATE(device='[relax, relax_model, palpha_eps, ptgalpha_eps]')
