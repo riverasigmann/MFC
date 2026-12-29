@@ -69,14 +69,15 @@ contains
     end subroutine s_surface_species_residual
 
     !> Balance gas-side conduction and radiation against heterogeneous reaction heat.
-    subroutine s_surface_energy_residual(pres, T_IP, T_s, d, Ys_s, emissivity, T_rad, R_energy, flux_scale)
+    subroutine s_surface_energy_residual(pres, T_IP, T_s, d, Ys_s, emissivity, T_rad, R_energy, flux_scale, grad)
 
         $:GPU_ROUTINE(parallelism='[seq]')
 
         real(wp), intent(in)  :: pres, T_IP, T_s, d, emissivity, T_rad
         real(wp), intent(in)  :: Ys_s(num_species)
         real(wp), intent(out) :: R_energy, flux_scale
-        real(wp)              :: mw_s, rho_s, k_s, q_rxn, q_rad
+        real(wp), intent(in)  :: grad(2)  !< dT/dn = grad(1) - grad(2)*T_s; grad(2)=0 selects the original image difference
+        real(wp)              :: mw_s, rho_s, k_s, q_rxn, q_rad, q_cond
 
         call get_mixture_molecular_weight(Ys_s, mw_s)
         rho_s = pres*mw_s/(gas_constant*T_s)
@@ -84,14 +85,19 @@ contains
         call get_mixture_thermal_conductivity_mixavg(T_s, Ys_s, k_s)
         call get_surface_reaction_heat_flux(rho_s, T_s, Ys_s, q_rxn)
 
-        R_energy = k_s*(T_s - T_IP)/d - q_rxn
+        if (grad(2) > 0._wp) then
+            q_cond = k_s*(grad(2)*T_s - grad(1))
+        else
+            q_cond = k_s*(T_s - T_IP)/d
+        end if
+        R_energy = q_cond - q_rxn
         ! With radiation the scale also takes the conduction and radiation terms, so a tiny emissivity converges to a slightly
         ! looser tolerance than zero emissivity; the root agrees to within that tolerance, but not bit for bit.
         flux_scale = max(abs(q_rxn), 1._wp)
         if (emissivity > 0._wp) then
             ! T_s^4 - T_rad^4 factored, so the difference keeps its digits when T_s is close to T_rad
             q_rad = emissivity*sigma_sb*(T_s - T_rad)*(T_s + T_rad)*(T_s*T_s + T_rad*T_rad)
-            flux_scale = max(flux_scale, abs(q_rad), abs(k_s*(T_s - T_IP)/d))
+            flux_scale = max(flux_scale, abs(q_rad), abs(q_cond))
             R_energy = R_energy + q_rad
         end if
 
@@ -227,16 +233,21 @@ contains
     end subroutine s_pick_bath_species
 
     !> Solve for a reacting surface. thermal_bc=0: zero-normal-gradient T; 1: prescribed T; 2: energy balance.
-    subroutine s_solve_surface(pres, T_IP, T_wall, d, Ys_IP, W_species, thermal_bc, emissivity, T_rad, Ys_s, T_s, mdot_s, converged)
+    subroutine s_solve_surface(pres, T_IP, T_wall, d, Ys_IP, W_species, thermal_bc, emissivity, T_rad, Ys_s, T_s, mdot_s, &
+                               & converged, thermal_grad)
 
         $:GPU_ROUTINE(parallelism='[seq]')
 
-        real(wp), intent(in)  :: pres, T_IP, T_wall, d, emissivity, T_rad
-        real(wp), intent(in)  :: Ys_IP(num_species), W_species(num_species)
-        integer, intent(in)   :: thermal_bc
-        real(wp), intent(out) :: Ys_s(num_species), T_s, mdot_s
-        logical, intent(out)  :: converged
+        real(wp), intent(in)           :: pres, T_IP, T_wall, d, emissivity, T_rad
+        real(wp), intent(in)           :: Ys_IP(num_species), W_species(num_species)
+        integer, intent(in)            :: thermal_bc
+        real(wp), intent(out)          :: Ys_s(num_species), T_s, mdot_s
+        logical, intent(out)           :: converged
+        real(wp), optional, intent(in) :: thermal_grad(2)
+        real(wp)                       :: grad(2)
 
+        grad = 0._wp
+        if (present(thermal_grad)) grad = thermal_grad
         converged = .false.
         Ys_s = Ys_IP
         mdot_s = 0._wp
@@ -257,7 +268,7 @@ contains
         ! here for a fixed T_s, NVHPC OpenACC (whose cross-file IPO inlines both into this routine) returned non-converged
         ! species solves at ghost points the CPU build solved, and the wall fell back to inert.
         call s_solve_surface_energy(pres, T_IP, d, Ys_IP, W_species, thermal_bc == 2, emissivity, T_rad, Ys_s, T_s, mdot_s, &
-                                    & converged)
+                                    & converged, grad)
 
     end subroutine s_solve_surface
 
@@ -384,12 +395,13 @@ contains
     !! can be stepped over. A root pair inside a stretch where |F| grows would need F to turn and cross zero twice within one
     !! step of up to 20%. No root before T_surface_min or T_surface_max is reported as not converged.
     subroutine s_solve_surface_energy(pres, T_IP, d, Ys_IP, W_species, solve_temperature, emissivity, T_rad, Ys_s, T_s, mdot_s, &
-                                      & converged)
+                                      & converged, grad)
 
         $:GPU_ROUTINE(parallelism='[seq]')
 
         real(wp), intent(in)    :: pres, T_IP, d, emissivity, T_rad
         real(wp), intent(in)    :: Ys_IP(num_species), W_species(num_species)
+        real(wp), intent(in)    :: grad(2)
         logical, intent(in)     :: solve_temperature       !< False: only the species balance, at the given T_s
         real(wp), intent(inout) :: Ys_s(num_species), T_s  !< In: initial composition and temperature
         real(wp), intent(out)   :: mdot_s
@@ -426,7 +438,7 @@ contains
                 return
             end if
             if (.not. ok) return
-            call s_surface_energy_residual(pres, T_IP, T_c, d, Ys_s, emissivity, T_rad, F_c, flux_scale)
+            call s_surface_energy_residual(pres, T_IP, T_c, d, Ys_s, emissivity, T_rad, F_c, flux_scale, grad)
             T_s = T_c
             if (abs(F_c) < energy_tol*flux_scale) then
                 if (tight) then
@@ -446,7 +458,7 @@ contains
                 T_p = T_c*(1._wp + fd_eps_T)
                 ! Keep the slope probe inside the surface window: at T_c = T_surface_max probe below instead
                 if (T_p > T_surface_max) T_p = T_c*(1._wp - fd_eps_T)
-                call s_surface_energy_residual(pres, T_IP, T_p, d, Ys_s, emissivity, T_rad, F_p, flux_scale)
+                call s_surface_energy_residual(pres, T_IP, T_p, d, Ys_s, emissivity, T_rad, F_p, flux_scale, grad)
             else if (.not. bracketed) then
                 if ((F_c < 0._wp) .neqv. (F_a < 0._wp)) then
                     bracketed = .true.
