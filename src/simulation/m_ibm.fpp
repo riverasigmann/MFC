@@ -79,10 +79,9 @@ module m_ibm
 
     implicit none
 
-    private :: s_thermal_probe_temperature, s_compute_image_points, s_compute_interpolation_coeffs, s_interpolate_image_point, &
-        & s_find_ghost_points, s_find_num_ghost_points, s_compute_ghost_point_pressure, s_compute_ghost_point_velocity, &
-        & s_interpolation_weights, s_wall_fill, f_tsc_apply, f_quad_fill, f_in_inj_port, s_inj_port_offset, f_blowing_velocity, &
-        & f_gp_radial_vector
+    private :: s_compute_image_points, s_compute_interpolation_coeffs, s_interpolate_image_point, s_find_ghost_points, &
+        & s_find_num_ghost_points, s_compute_ghost_point_pressure, s_compute_ghost_point_velocity, s_interpolation_weights, &
+        & s_wall_fill, f_tsc_apply, f_quad_fill, f_in_inj_port, s_inj_port_offset, f_blowing_velocity, f_gp_radial_vector
     ; public :: s_initialize_ibm_module, s_ibm_setup, s_ibm_correct_state, s_finalize_ibm_module, s_report_ibm_surface, &
         & s_write_ib_surface, s_ib_flux_wall_prepare, s_accumulate_inj_port_flow, s_inj_port_control, s_inj_port_restart, &
         & s_write_inj_port_state, s_update_ib_temperatures, s_ibm_alloc_fine, s_ibm_setup_fine, s_ibm_swap_to_fine, &
@@ -105,13 +104,11 @@ module m_ibm
     !> Quadratic wall-normal fill of one ghost point (ib_wall_order = 2): TSC stencils of two probes along the surface normal and
     !! the Lagrange weights that carry the profile through them back to the ghost (see s_wall_fill).
     type :: wall_fill
-        integer                   :: tier        !< 1 quadratic, 2 linear mirror (the outer probe lacks fluid), 3 the wall value
-        real(wp), dimension(3)    :: lw          !< Lagrange weights on (phi_w, phi_1, phi_2)
-        real(wp), dimension(2)    :: llin        !< Linear mirror on (phi_w, phi_1), which bounds the quadratic
-        integer, dimension(3)     :: ic1, ic2    !< TSC stencil centres of the probes
-        real(wp), dimension(3, 3) :: wd1, wd2    !< TSC weights of the probes
-        real(wp), dimension(3)    :: loc1, loc2  !< Physical probe locations (grid coordinates)
-        real(wp)                  :: s1          !< First probe distance, second is 2*s1
+        integer                   :: tier      !< 1 quadratic, 2 linear mirror (the outer probe lacks fluid), 3 the wall value
+        real(wp), dimension(3)    :: lw        !< Lagrange weights on (phi_w, phi_1, phi_2)
+        real(wp), dimension(2)    :: llin      !< Linear mirror on (phi_w, phi_1), which bounds the quadratic
+        integer, dimension(3)     :: ic1, ic2  !< TSC stencil centres of the probes
+        real(wp), dimension(3, 3) :: wd1, wd2  !< TSC weights of the probes
     end type wall_fill
 
     !> Ghost-point updates per fill tier and AMR level (0 = the coarse grid), summed over the run and reported at its end, because a
@@ -160,14 +157,17 @@ module m_ibm
     $:GPU_DECLARE(create='[gp_col, gp_slab]')
 
     !> ib_flux_wall: per ghost point with a fluid face neighbor of a body, from its surface solve (zero for an inert body), the
-    !! species mass fluxes into the gas (1:num_species), the energy flux (ibw_e), the blowing velocity (ibw_u:ibw_u + 2) and the
-    !! wall area per face area, 1/sum|n_i| (ibw_a, 0 off a wall); ib_wall_theta: each fluid cell's positivity factor on its wall
-    !! faces' rates. Without chemistry, an injection port's density (ibw_m, inj_rho), unscaled normal blowing speed (ibw_v, the
-    !! flow-rate target with inj_tau), injected fluid (ibw_f; 0 = impermeable) and the total enthalpy per unit mass it carries
-    !! (ibw_e)
+    !! species mass fluxes into the gas (1:num_species), the energy flux they carry (ibw_e), the blowing velocity (ibw_u:ibw_u + 2)
+    !! and the wall area per face area, 1/sum|n_i| (ibw_a, 0 off a wall). Where the surface energy balance set the wall temperature
+    !! (thermal_bc = 2, converged) also its conductive heat flux into the gas (ibw_q) and a flag (ibw_c = 1): those faces take ibw_q
+    !! and the diffusion stencil leaves their conduction out; every other wall face (ibw_c = 0) keeps the stencil's conduction.
+    !! ib_wall_theta: each fluid cell's positivity factor on its wall faces' rates. Without chemistry, an injection port's density
+    !! (ibw_m, inj_rho), unscaled normal blowing speed (ibw_v, the flow-rate target with inj_tau), injected fluid (ibw_f; 0 =
+    !! impermeable) and the total enthalpy per unit mass it carries (ibw_e)
     integer, parameter, public  :: ibw_e = num_species + 1, ibw_u = num_species + 2
     integer, parameter, public  :: ibw_m = num_species + 5, ibw_v = num_species + 6, ibw_f = num_species + 7
-    integer, parameter, public  :: ibw_a = num_species + 8
+    integer, parameter, public  :: ibw_q = num_species + 8, ibw_c = num_species + 9
+    integer, parameter, public  :: ibw_a = num_species + 10
     real(wp), parameter, public :: inj_alpha_trace = 1.e-8_wp  !< Volume fraction of each fluid not injected (inj_fluid)
     ! Not allocatable: the AMD OpenMP kernels of m_riemann_solver_hllc assume every allocatable they name is present, and these
     ! are only filled under ib_flux_wall (their sf stay unassociated otherwise, as alf_sum's do in m_rhs)
@@ -792,6 +792,7 @@ contains
         real(wp) :: alpha_q, alpha_rho_q, e_q
         real(wp) :: T_IP, mw_IP, e_IP  !< Image-point temperature, mixture MW, and mass-specific internal energy (chemistry)
         real(wp) :: T_s, T_g, mw_s, mw_g, rho_s, rho_g, mdot_s, v_stefan, d
+        real(wp) :: q_cond  !< Conductive heat flux into the gas of the surface energy balance (thermal_bc = 2)
         real(wp) :: T_adv  !< Temperature of the advected ghost state: T_s, or the windowed mirror T_g on a moving wall
         real(wp), dimension(${NUM_SPECIES}$) :: mdot_k, h_w  !< ib_flux_wall: species mass fluxes into the gas; species enthalpies
         real(wp) :: e_s, nrm_l  !< ib_flux_wall: energy flux into the gas; length of the ghost's normal
@@ -799,8 +800,6 @@ contains
         logical :: use_ccst  !< ib_slip_ccst applies to this ghost point
         logical :: inj_gp  !< The ghost point's wall is in its body's injection port (inj_species, inj_fluid)
         logical :: surface_converged
-        logical :: probe_ok
-        real(wp) :: thermal_grad(2), T1, T2, T_bound
         ! Per-call reacting-surface failure tallies (see the module-level counters). Counted with atomics on copied scalars, not
         ! in the ghost-point kernel's reduction: on Cray OpenMP offload that reduction came back corrupted (millions of counts from
         ! ~1e3 updates) whenever a thermal_bc = 2 surface solve ran in the kernel.
@@ -869,11 +868,10 @@ contains
             $:GPU_PARALLEL_LOOP(private='[i, vel_b, dyn_pres, alpha_rho_IP, alpha_IP, alpha_rho_GP, pres_IP, pres_GP, vel_IP, &
                                 & vel_g, r_IP, v_IP, pb_IP, mv_IP, nmom_IP, presb_IP, massv_IP, rho, gamma, pi_inf, Re_K, gp, &
                                 & norm, buf, radial_vector, j, k, l, q, qv_K, c_IP, nbub, patch_id, Ys_IP, W_species, T_IP, &
-                                & mw_IP, e_IP, Ys_g, Ys_s, T_s, T_g, T_adv, mw_s, mw_g, rho_s, rho_g, mdot_s, v_stefan, d, &
-                                & surface_converged, vel_sum_g, E_ghost, alpha_q, alpha_rho_q, e_q, mdot_k, h_w, e_s, nrm_l, wf, &
-                                & h_IP, dh_ccst, p_ratio, use_ccst, inj_gp, vel_sw, probe_ok, thermal_grad, T1, T2, T_bound]', &
-                                & reduction='[[nf1, nf2, nf3]]', reductionOp='[+]', copy='[n_not_converged, n_ill_posed]', &
-                                & firstprivate='[cv, nc]', present='[ghost_points]')
+                                & mw_IP, e_IP, Ys_g, Ys_s, T_s, T_g, T_adv, mw_s, mw_g, rho_s, rho_g, mdot_s, q_cond, v_stefan, &
+                                & d, surface_converged, vel_sum_g, E_ghost, alpha_q, alpha_rho_q, e_q, mdot_k, h_w, e_s, nrm_l, &
+                                & wf, h_IP, dh_ccst, p_ratio, use_ccst, inj_gp, vel_sw]', reduction='[[nf1, nf2, nf3]]', &
+                                & reductionOp='[+]', copy='[n_not_converged, n_ill_posed]', firstprivate='[cv, nc]', present='[ghost_points]')
             do i = 1, num_gps
                 if (record_surface) gp_surf(1, i) = 0._wp
                 ghost_points(i)%T_cond = T_cond_unset
@@ -930,22 +928,6 @@ contains
                     end do
                 end if
 
-                ! Compute the existing velocity probe geometry once.
-                wf%tier = 3
-                if (ib_wall_quad .and. .not. gp%slip) call s_wall_fill(gp, wf)
-                ! With two admissible fluid probes use the quadratic; otherwise retain the image-point closure.
-                thermal_grad = 0._wp
-                if (chemistry .and. wf%tier == 1 .and. num_fluids == 1 .and. .not. cyl_coord .and. .not. amr &
-                    & .and. patch_ib(patch_id)%moving_ibm == 0 .and. .not. patch_ib(patch_id)%wall_column &
-                    & .and. patch_ib(patch_id)%inj_species == 0 .and. patch_ib(patch_id)%surface_reaction == 1 &
-                    & .and. (patch_ib(patch_id)%thermal_bc == 1 .or. patch_ib(patch_id)%thermal_bc == 2)) then
-                    call s_thermal_probe_temperature(q_prim_vf, ib_markers, wf%loc1, T1, probe_ok)
-                    if (probe_ok) then
-                        call s_thermal_probe_temperature(q_prim_vf, ib_markers, wf%loc2, T2, probe_ok)
-                        if (probe_ok) thermal_grad = [(4._wp*T1 - T2)/(2._wp*wf%s1), 3._wp/(2._wp*wf%s1)]
-                    end if
-                end if
-
                 ! Thermal and heterogeneous reacting-surface boundary conditions.
                 v_stefan = 0._wp
                 surface_converged = .false.
@@ -971,7 +953,7 @@ contains
                             call s_solve_surface(pres_IP, T_IP, patch_ib(patch_id)%Twall, d, Ys_IP, W_species, merge(1, &
                                                  & patch_ib(patch_id)%thermal_bc, f_holds_twall(patch_ib(patch_id)%thermal_bc)), &
                                                  & patch_ib(patch_id)%emissivity, patch_ib(patch_id)%T_rad, Ys_s, T_s, mdot_s, &
-                                                 & surface_converged, thermal_grad)
+                                                 & q_cond, surface_converged)
                             if (.not. surface_converged) then
                                 $:GPU_ATOMIC(atomic='update')
                                 n_not_converged = n_not_converged + 1
@@ -995,6 +977,8 @@ contains
                             if (ib_wall_src(ibw_a)%sf(j, k, l) > 0._wp) then
                                 mdot_k = 0._wp
                                 e_s = 0._wp
+                                ib_wall_src(ibw_q)%sf(j, k, l) = 0._wp
+                                ib_wall_src(ibw_c)%sf(j, k, l) = 0._wp
                                 if (surface_converged .and. rho_s > 0._wp) then
                                     ! Scale only species enthalpy. Blowing kinetic energy stays in mechanical units.
                                     call get_surface_net_production_rates(rho_s, T_s, Ys_s, mdot_k)
@@ -1007,6 +991,13 @@ contains
                                         end if
                                         e_s = e_s + mdot_k(q)*(h_w(q) + 0.5_wp*v_stefan**2)
                                     end do
+                                    ! The gas takes the conductive flux that closed the surface energy balance, not a second
+                                    ! evaluation from the ghost temperature. The other modes have no balance to close.
+                                    if (patch_ib(patch_id)%thermal_bc == 2) then
+                                        if (acoustic_beta < 1._wp) q_cond = acoustic_beta*q_cond
+                                        ib_wall_src(ibw_q)%sf(j, k, l) = q_cond
+                                        ib_wall_src(ibw_c)%sf(j, k, l) = 1._wp
+                                    end if
                                 end if
                                 $:GPU_LOOP(parallelism='[seq]')
                                 do q = 1, num_species
@@ -1038,13 +1029,6 @@ contains
                     ! below that of the same body held fixed, so it carries the windowed mirror.
                     call s_blend_ghost_temperature(T_IP, T_s, -huge(1._wp), huge(1._wp), f_face_theta(q_prim_vf, ib_markers, gp, &
                                                    & T_IP, T_s), T_g)
-                    ! Use the same two probes for conduction, retaining the existing quadratic and face limiters.
-                    if (thermal_grad(2) > 0._wp .and. surface_converged) then
-                        T_g = f_quad_fill(T_s, T1, T2, wf%lw, wf%llin)
-                        call s_blend_ghost_temperature(T1, T_s, -huge(1._wp), huge(1._wp), f_face_theta(q_prim_vf, ib_markers, &
-                                                       & gp, T1, T_s), T_bound)
-                        if (abs(T_g - T_s) > abs(T_bound - T_s)) T_g = T_bound
-                    end if
                     T_adv = T_s
                     if (patch_ib(patch_id)%moving_ibm /= 0) T_adv = min(max(T_g, T_surface_min), T_surface_max)
                     call s_blend_ghost_species(Ys_IP, Ys_s, Ys_g)
@@ -1108,7 +1092,9 @@ contains
                 end do
 
                 ! Calculate velocity of ghost cell
+                wf%tier = 3
                 if (ib_wall_quad .and. .not. gp%slip) then
+                    call s_wall_fill(gp, wf)
                     if (wf%tier == 1) nf1 = nf1 + 1
                     if (wf%tier == 2) nf2 = nf2 + 1
                     if (wf%tier == 3) nf3 = nf3 + 1
@@ -3843,7 +3829,6 @@ contains
         ghost_depth = abs(real(gp%levelset, kind=wp))
         probe1_dist = max(cell_vol**(1._wp/real(num_dims, wp)), ghost_depth)
         probe2_dist = 2._wp*probe1_dist
-        wf%s1 = probe1_dist
 
         wall_normal = gp%levelset_norm/max(sqrt(sum(gp%levelset_norm**2)), sgm_eps)
         ! A deep ghost's probe can lie beyond the halo, where its stencil is clamped and the fill would depend on the domain
@@ -3859,12 +3844,10 @@ contains
             wall_loc = f_ib_cell_xyz(gp%loc(1), gp%loc(2), gp%loc(3)) + ghost_depth*wall_normal
             probe_loc = wall_loc + probe1_dist*wall_normal
             probe_loc = f_ib_grid_loc(probe_loc)
-            wf%loc1 = probe_loc
             call s_tsc_weights(ib_markers, probe_loc, wf%ic1, wf%wd1, probe1_fluid_frac)
             in1 = all(abs(probe_loc(1:2) - cell_grid(1:2)) <= reach*width(1:2))
             probe_loc = wall_loc + probe2_dist*wall_normal
             probe_loc = f_ib_grid_loc(probe_loc)
-            wf%loc2 = probe_loc
             call s_tsc_weights(ib_markers, probe_loc, wf%ic2, wf%wd2, probe2_fluid_frac)
             in2 = all(abs(probe_loc(1:2) - cell_grid(1:2)) <= reach*width(1:2))
         else
@@ -3873,10 +3856,8 @@ contains
             if (p > 0) wall_loc(3) = z_cc(gp%loc(3))
             wall_loc = wall_loc + ghost_depth*wall_normal
             probe_loc = wall_loc + probe1_dist*wall_normal
-            wf%loc1 = probe_loc
             call s_tsc_weights(ib_markers, probe_loc, wf%ic1, wf%wd1, probe1_fluid_frac)
             probe_loc = wall_loc + probe2_dist*wall_normal
-            wf%loc2 = probe_loc
             call s_tsc_weights(ib_markers, probe_loc, wf%ic2, wf%wd2, probe2_fluid_frac)
             do d = 1, num_dims
                 in1 = in1 .and. abs((ghost_depth + probe1_dist)*wall_normal(d)) <= reach*width(d)
@@ -3896,52 +3877,6 @@ contains
         wf%tier = 1
 
     end subroutine s_wall_fill
-
-    !> Physical temperature at a wall-normal probe. Use the existing Lagrange interpolation only on an entirely fluid stencil; never
-    !! read an advective or conductive ghost temperature.
-    subroutine s_thermal_probe_temperature(q_prim_vf, markers, loc, T_probe, ok)
-
-        $:GPU_ROUTINE(parallelism='[seq]')
-        type(scalar_field), dimension(sys_size), intent(in) :: q_prim_vf
-        type(integer_field), intent(in)                     :: markers
-        real(wp), dimension(3), intent(in)                  :: loc
-        real(wp), intent(out)                               :: T_probe
-        logical, intent(out)                                :: ok
-        integer, dimension(3)                               :: ic
-        real(wp), dimension(3, 3)                           :: wd
-        real(wp), dimension(${NUM_SPECIES}$)                :: Y
-        real(wp)                                            :: ff, weight, rho_cell, pres_cell, mw, Tc
-        integer                                             :: ii, jj, kk, j, k, l, q
-
-        ok = .false.
-        T_probe = 0._wp
-        call s_lag3_weights(markers, loc, ic, wd, ff)
-        if (ff < 1._wp) return
-        do ii = 1, 3
-            j = ic(1) + ii - 2
-            do jj = 1, 3
-                k = ic(2) + jj - 2
-                do kk = 1, merge(3, 1, p /= 0)
-                    l = ic(3) + (kk - 2)*min(p, 1)
-                    weight = wd(ii, 1)*wd(jj, 2)*wd(kk, 3)
-                    if (weight == 0._wp) cycle
-                    if (markers%sf(j, k, l) /= 0) return
-                    rho_cell = q_prim_vf(eqn_idx%cont%beg)%sf(j, k, l)
-                    pres_cell = q_prim_vf(eqn_idx%E)%sf(j, k, l)
-                    if (.not. (rho_cell > 0._wp .and. pres_cell > 0._wp)) return
-                    do q = 1, num_species
-                        Y(q) = q_prim_vf(eqn_idx%species%beg + q - 1)%sf(j, k, l)
-                    end do
-                    call get_mixture_molecular_weight(Y, mw)
-                    Tc = pres_cell*mw/(rho_cell*gas_constant)
-                    if (.not. (Tc > 0._wp .and. Tc < huge(1._wp))) return
-                    T_probe = T_probe + weight*Tc
-                end do
-            end do
-        end do
-        ok = T_probe > 0._wp .and. T_probe < huge(1._wp)
-
-    end subroutine s_thermal_probe_temperature
 
     !> Tensor product of the 1D TSC weights: the coefficient on each cell of the 3x3x3 stencil.
     function f_tsc_stencil(wd) result(c)
@@ -6514,7 +6449,7 @@ contains
                 bc_d = bc_z; nd = p
             end select
             ! Both sides at once, by every rank with an MPI neighbour in d (as s_populate_variables_buffers). The MPI halo buffers
-            ! hold sys_size variables; ibw_a can be larger (no chemistry: 8 slots)
+            ! hold sys_size variables; ibw_a can be larger (no chemistry: 10 slots)
             if (max(bc_d%beg, bc_d%end) >= 0) then
                 do q = 1, ibw_a, sys_size
                     call s_mpi_sendrecv_variables_buffers(ib_wall_src(q:min(q + sys_size - 1, ibw_a)), d, 0, min(sys_size, &

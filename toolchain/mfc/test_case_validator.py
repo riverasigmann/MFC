@@ -809,7 +809,7 @@ class TestAmrDefaults(unittest.TestCase):
         react.update({"patch_ib(1)%thermal_bc": 1, "patch_ib(1)%Twall": 1200.0})
         validate_case_constraints({**ib, **react}, "simulation")
         validate_case_constraints({**ib, "chemistry": "T", "cantera_file": "h2o2.yaml", "patch_ib(1)%thermal_bc": 1, "patch_ib(1)%Twall": 1200.0, "patch_ib(1)%thermal_layer": 1.0e-3}, "simulation")
-        validate_case_constraints({**ib, **react, "patch_ib(1)%thermal_bc": 2}, "simulation")
+        validate_case_constraints({**ib, **react, "patch_ib(1)%thermal_bc": 2, "ib_flux_wall": "T"}, "simulation")
         validate_case_constraints({**ib, **react, "ib_flux_wall": "T"}, "simulation")
         port = {"ib_flux_wall": "T", "patch_ib(1)%v_blow": 0.05, "patch_ib(1)%inj_fluid": 1, "patch_ib(1)%inj_rho": 1.5, "patch_ib(1)%inj_radius": 0.06}
         port.update({"patch_ib(1)%inj_center(1)": 0.1})
@@ -1116,7 +1116,7 @@ class TestAcousticReduction(ConstraintTestCase):
         self.assertRejects({**force_case, "patch_ib(1)%vel(1)": 1.0}, "zero velocity and rotation")
         self.assertRejects({**force_case, "patch_ib(1)%angular_vel(3)": 1.0}, "zero velocity and rotation")
         self.assertRejects({**force_case, "collision_model": 1}, "requires collision_model")
-        self.assertAccepts({**case, "acoustic_reduction": 1, "ib_flux_wall": "F"})
+        self.assertAccepts({**case, "acoustic_reduction": 1, "ib_flux_wall": "F", "patch_ib(1)%thermal_bc": 1})
         for key, value in (("ib_flux_wall", "F"), ("ib_mass_relax", 1), ("patch_ib(1)%thermal_bc", 3), ("patch_ib(1)%slip", "T"), ("ib_wall_order", 1)):
             self.assertRejects({**case, key: value}, f"requires {key}")
         self.assertRejects({**case, "num_ibs": 2}, "requires patch_ib(2)%surface_reaction")
@@ -1208,7 +1208,15 @@ class TestImmersedBoundarySurfaceChemistry(ConstraintTestCase):
         self.assertRejects({**hot, "patch_ib(1)%thermal_layer": -1.0}, "thermal_layer must be >= 0")
 
     def test_a_bc2_thermal_layer_needs_a_valid_reference_temperature(self):
-        circle = {**self.case(thermal_bc=2, surface_reaction=1), "chemistry": "T", "cantera_file": "h2o2.yaml", "surface_cantera_file": "s.yaml", "surface_phase": "surf"}
+        circle = {
+            **self.case(thermal_bc=2, surface_reaction=1),
+            "ib_flux_wall": "T",
+            "riemann_solver": 2,
+            "chemistry": "T",
+            "cantera_file": "h2o2.yaml",
+            "surface_cantera_file": "s.yaml",
+            "surface_phase": "surf",
+        }
         sphere = {**circle, **TestCylinderAxis.BASE_3D, "patch_icpp(1)%geometry": 9, "patch_ib(1)%geometry": 8, "patch_ib(1)%z_centroid": 0.5}
         for stage in ("pre_process", "simulation"):
             for body in (circle, sphere):
@@ -1224,6 +1232,20 @@ class TestImmersedBoundarySurfaceChemistry(ConstraintTestCase):
             validate_case_constraints({**zero_layer, "patch_ib(1)%Twall": 100.0}, stage)
             with self.assertRaisesRegex(CaseConstraintError, "thermal_bc = 2 requires surface_reaction = 1"):
                 validate_case_constraints({**layer, "patch_ib(1)%Twall": 1200.0, "patch_ib(1)%surface_reaction": 0}, stage)
+
+    def test_a_surface_energy_balance_needs_the_flux_wall(self):
+        """The ghost-state wall evaluates the conduction a second time, so energy is lost at a thermal_bc = 2 surface."""
+        mechanism = {"chemistry": "T", "cantera_file": "h2o2.yaml", "surface_cantera_file": "s.yaml", "surface_phase": "surf", "riemann_solver": 2}
+        message = r"patch_ib\(1\)%thermal_bc = 2 with surface_reaction = 1 requires ib_flux_wall = T"
+        balance = {**self.case(thermal_bc=2, surface_reaction=1), **mechanism}
+        for stage in ("pre_process", "simulation"):
+            for case in (balance, {**balance, "ib_flux_wall": "F"}):
+                with self.subTest(stage=stage), self.assertRaisesRegex(CaseConstraintError, message):
+                    validate_case_constraints(case, stage)
+            validate_case_constraints({**balance, "ib_flux_wall": "T"}, stage)
+            # The other thermal conditions have no surface energy balance and keep both walls
+            for other in ({"thermal_bc": 0}, {"thermal_bc": 1, "Twall": 1200.0}, {"thermal_bc": 3, "Twall": 1200.0, "rho_solid": 1800.0, "cp_solid": 700.0}):
+                validate_case_constraints({**self.case(surface_reaction=1, **other), **mechanism}, stage)
 
     def test_surface_output_needs_chemistry(self):
         self.assertRejects({**self.case(thermal_bc=1, Twall=1200.0), "ib_surface_wrt": "T"}, "ib_surface_wrt requires ib and chemistry")
@@ -1280,7 +1302,7 @@ class TestImmersedBoundarySurfaceChemistry(ConstraintTestCase):
         self.assertRejects({**body, "patch_ib(1)%emissivity": 0.9, "patch_ib(1)%T_rad": 1e10}, "T_rad**4 must fit in single precision")
 
     def test_a_reacting_surface_radiates_only_with_valid_inputs(self):
-        body = {**self.case(thermal_bc=2, surface_reaction=1), "chemistry": "T", "surface_cantera_file": "surface.yaml", "surface_phase": "surface"}
+        body = {**self.case(thermal_bc=2, surface_reaction=1), "ib_flux_wall": "T", "riemann_solver": 2, "chemistry": "T", "surface_cantera_file": "surface.yaml", "surface_phase": "surface"}
         emissivity, bath = "patch_ib(1)%emissivity", "patch_ib(1)%T_rad"
         self.assertAccepts(body)
         self.assertAccepts({**body, emissivity: 0.8, bath: 300.0})
@@ -1310,7 +1332,7 @@ class TestImmersedBoundarySurfaceChemistry(ConstraintTestCase):
 
     def test_the_energy_balance_needs_a_reacting_surface(self):
         self.assertRejects({**self.case(thermal_bc=2), "chemistry": "T"}, "thermal_bc = 2 requires surface_reaction = 1")
-        self.assertAccepts({**self.case(thermal_bc=2, surface_reaction=1), "chemistry": "T", "surface_cantera_file": "s.yaml", "surface_phase": "surf"})
+        self.assertAccepts({**self.case(thermal_bc=2, surface_reaction=1), "ib_flux_wall": "T", "riemann_solver": 2, "chemistry": "T", "surface_cantera_file": "s.yaml", "surface_phase": "surf"})
 
     def test_a_reacting_surface_needs_chemistry_and_no_injection(self):
         self.assertRejects(self.case(surface_reaction=1), "surface_reaction = 1 requires chemistry = T")

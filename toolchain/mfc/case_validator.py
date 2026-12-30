@@ -1187,6 +1187,12 @@ class CaseValidator:
                 )
 
             self.prohibit(thermal_bc == 2 and surface_reaction != 1, f"patch_ib({i})%thermal_bc = 2 requires surface_reaction = 1")
+            # Mirrored in m_checker.fpp (s_check_inputs_ib_surface_energy) for direct namelist input
+            self.prohibit(
+                surface_reaction == 1 and thermal_bc == 2 and self.get("ib_flux_wall", "F") != "T",
+                f"patch_ib({i})%thermal_bc = 2 with surface_reaction = 1 requires ib_flux_wall = T: the ghost-state wall recomputes the "
+                "conduction into the gas, which then does not match the surface energy balance, so energy is lost at the surface",
+            )
 
             # thermal_bc = 3 evolves Twall as one lumped body, so it needs the body's heat capacity and volume. Moving bodies are
             # excluded: the evolved Twall is not carried with a body that changes rank.

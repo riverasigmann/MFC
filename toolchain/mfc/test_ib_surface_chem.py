@@ -17,7 +17,7 @@ program reference
     use m_ib_surface_chem
     implicit none
     integer :: ierr, mode, bc
-    real(KIND) :: pres, t_ip, t_wall, d, t_s, mdot, t_lo, t_hi, theta_max, t_g, emissivity, t_rad
+    real(KIND) :: pres, t_ip, t_wall, d, t_s, mdot, q_cond, t_lo, t_hi, theta_max, t_g, emissivity, t_rad, grad(2)
     real(KIND) :: y_ip(num_species), y_s(num_species), y_g(num_species)
     logical :: converged
     do
@@ -25,8 +25,14 @@ program reference
         if (ierr /= 0) exit
         if (mode == 1) then
             read(*,*) pres, t_ip, t_wall, d, bc, emissivity, t_rad, y_ip
-            call s_solve_surface(pres, t_ip, t_wall, d, y_ip, molecular_weights, bc, emissivity, t_rad, y_s, t_s, mdot, converged)
+            call s_solve_surface(pres, t_ip, t_wall, d, y_ip, molecular_weights, bc, emissivity, t_rad, y_s, t_s, mdot, q_cond, converged)
             write(*,'(I2,1X,*(ES25.16E3,1X))') merge(1, 0, converged), t_s, mdot, y_s
+        else if (mode == 3) then
+            ! The conductive flux, with a one-sided gradient grad(1) - grad(2)*T_s (zero: the image-point difference)
+            read(*,*) pres, t_ip, t_wall, d, bc, emissivity, t_rad, grad, y_ip
+            call s_solve_surface(pres, t_ip, t_wall, d, y_ip, molecular_weights, bc, emissivity, t_rad, y_s, t_s, mdot, q_cond, &
+                                 & converged, grad)
+            write(*,'(I2,1X,*(ES25.16E3,1X))') merge(1, 0, converged), t_s, q_cond, y_s
         else
             read(*,*) t_ip, t_s, t_lo, t_hi, theta_max, y_ip, y_s
             call s_blend_ghost_temperature(t_ip, t_s, t_lo, t_hi, theta_max, t_g)
@@ -239,3 +245,37 @@ def test_energy_balance_takes_the_first_root_from_the_gas(carbon, energy_solves,
     assert np.max(np.abs(species)) < 1e-5 * scale
     assert abs(energy) < 1e-5 * max(q_scale, 1.0)
     assert mdot == pytest.approx(mdot_ct, rel=1e-10)
+
+
+@pytest.mark.parametrize("emissivity", [0.0, 0.8])
+@pytest.mark.parametrize("grad", [None, (1.5e4 * 1300.0, 1.5e4)])
+def test_conductive_flux_closes_the_surface_energy_balance(tmp_path, carbon, emissivity, grad):
+    """The conductive flux returned for the gas is the one of the converged balance: k_s times the wall gradient at the returned
+    state, and reaction heat less radiation, both from Cantera. The enthalpy the gas then receives, sum_k mdot_k h_k + q_cond, is
+    what the solid gives up, mdot h_C - q_rad. A prescribed wall temperature has no balance and returns zero."""
+    gas, surface = carbon
+    t_ip, t_rad, sigma = 1200.0, 300.0, 5.670374419e-8
+    y_ip = gas_state(gas, t_ip, "O2:1,N2:3.76,H2O:0.3")
+    g = grad or (0.0, 0.0)
+
+    def line(bc):
+        return f"3\n{PRES} {t_ip} 1300.0 {D} {bc} {emissivity} {t_rad} {g[0]} {g[1]} " + " ".join(map(str, y_ip))
+
+    balance, prescribed = run(tmp_path, gas, surface, [line(2), line(1)])
+    assert balance[0] == 1 and prescribed[0] == 1
+    assert prescribed[2] == 0.0
+    t_s, q_cond, y_s = balance[1], balance[2], balance[3:]
+    gas.TPY = t_s, PRES, y_s
+    gradient = (t_s - t_ip) / D if grad is None else g[1] * t_s - g[0]
+    assert q_cond == pytest.approx(gas.thermal_conductivity * gradient, rel=1e-6)
+    rate = cantera_reference(surface, t_s, PRES, y_s)
+    omega, q_rxn = rate[:-1], rate[-1]
+    q_rad = emissivity * sigma * (t_s**4 - t_rad**4)
+    scale = max(abs(q_rxn), abs(q_rad), abs(q_cond))
+    assert abs(q_cond + q_rad - q_rxn) < 1e-5 * scale
+    gas.TPY = t_s, PRES, y_s
+    graphite = next(phase for name, phase in surface.adjacent.items() if name != gas.name)
+    graphite.TP = t_s, PRES
+    mdot = omega @ gas.molecular_weights
+    into_gas = omega @ gas.partial_molar_enthalpies + q_cond
+    assert abs(into_gas - (mdot * graphite.enthalpy_mass - q_rad)) < 1e-5 * scale

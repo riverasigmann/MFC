@@ -376,7 +376,8 @@ contains
     end function f_qss_alpha
 
     !> Compute species mass diffusion fluxes at cell interfaces using mixture-averaged diffusivities.
-    subroutine s_compute_chemistry_diffusion_flux(idir, q_prim_qp, flux_src_flat, irx, iry, irz, q_T_sf, ib_marks, wall_a, ib_mode)
+    subroutine s_compute_chemistry_diffusion_flux(idir, q_prim_qp, flux_src_flat, irx, iry, irz, q_T_sf, ib_marks, wall_a, &
+        & wall_c, ib_mode)
 
         type(scalar_field), dimension(sys_size), intent(in) :: q_prim_qp
         !> Flat (x, y, z, var) source-flux buffer; a plain-array dummy because src/common cannot `use m_riemann_state`.
@@ -387,10 +388,11 @@ contains
         !> ib_mode 0: no immersed body. 1: q_T_sf holds the mirrored conduction temperature in body cells (m_ibm), which supply only
         !! the face temperature difference, so their properties use the cell's own state temperature p W/(rho R). 2: also the
         !! reacting-wall area share of each body cell (ib_flux_wall, wall_a): those faces carry the surface rates in the Riemann
-        !! flux, so diffusion keeps only conduction there. A kernel names ib_marks (and wall_a) only in the modes that use them, so
-        !! they may be unallocated otherwise
+        !! flux, so diffusion keeps only conduction there, and not even that where the Riemann flux also carries the conductive flux
+        !! of the surface energy balance (wall_c > 0). A kernel names ib_marks (and wall_a, wall_c) only in the modes that use them,
+        !! so they may be unallocated otherwise
         type(integer_field), intent(in)      :: ib_marks
-        type(scalar_field), intent(in)       :: wall_a
+        type(scalar_field), intent(in)       :: wall_a, wall_c
         integer, intent(in)                  :: ib_mode
         real(wp), dimension(${NUM_SPECIES}$) :: Xs_L, Xs_R, Xs_cell, Ys_L, Ys_R, Ys_cell
         real(wp), dimension(${NUM_SPECIES}$) :: mass_diffusivities_mixavg1, mass_diffusivities_mixavg2
@@ -562,8 +564,11 @@ contains
 
                                     #:if WALL
                                         if (f_flux_wall_face(x, y, z, offsets, ib_marks, wall_a)) then
+                                            ! The species' enthalpy goes with them: the wall rates carry sum_k mdot_k h_k(T_s),
+                                            ! which holds both the advected and the diffused part (mdot_k = Y_k mdot + j_k)
                                             Mass_Diffu_Flux = 0._wp
                                             Mass_Diffu_Energy = 0._wp
+                                            if (f_flux_wall_face(x, y, z, offsets, ib_marks, wall_c)) lambda_Cell = 0._wp
                                         end if
                                     #:endif
 
@@ -688,6 +693,7 @@ contains
                                         if (f_flux_wall_face(x, y, z, offsets, ib_marks, wall_a)) then
                                             Mass_Diffu_Flux = 0._wp
                                             Mass_Diffu_Energy = lambda_Cell*(T_R - T_L)/grid_spacing
+                                            if (f_flux_wall_face(x, y, z, offsets, ib_marks, wall_c)) Mass_Diffu_Energy = 0._wp
                                         end if
                                     #:endif
 

@@ -50,6 +50,7 @@ contains
 
         if (ib) then
             call s_check_inputs_ib_injection
+            call s_check_inputs_ib_surface_energy
         end if
 
     end subroutine s_check_inputs
@@ -135,5 +136,19 @@ contains
         end do
 
     end subroutine s_check_inputs_ib_injection
+
+    !> The surface energy balance of a reacting body (thermal_bc = 2) needs ib_flux_wall, through which the gas receives the
+    !! balance's own conductive flux. The ghost-state wall evaluates the conduction a second time and loses the difference.
+    impure subroutine s_check_inputs_ib_surface_energy
+
+        integer :: i
+
+        do i = 1, num_ibs
+            ! lint: runtime-check direct namelist input may bypass Python validation
+            @:PROHIBIT(patch_ib(i)%surface_reaction == 1 .and. patch_ib(i)%thermal_bc == 2 .and. .not. ib_flux_wall, &
+                       & "thermal_bc = 2 with surface_reaction = 1 requires ib_flux_wall = T: the ghost-state wall does not conserve energy at the surface")
+        end do
+
+    end subroutine s_check_inputs_ib_surface_energy
 
 end module m_checker

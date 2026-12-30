@@ -69,7 +69,7 @@ contains
     end subroutine s_surface_species_residual
 
     !> Balance gas-side conduction and radiation against heterogeneous reaction heat.
-    subroutine s_surface_energy_residual(pres, T_IP, T_s, d, Ys_s, emissivity, T_rad, R_energy, flux_scale, grad)
+    subroutine s_surface_energy_residual(pres, T_IP, T_s, d, Ys_s, emissivity, T_rad, R_energy, flux_scale, grad, q_cond)
 
         $:GPU_ROUTINE(parallelism='[seq]')
 
@@ -77,7 +77,8 @@ contains
         real(wp), intent(in)  :: Ys_s(num_species)
         real(wp), intent(out) :: R_energy, flux_scale
         real(wp), intent(in)  :: grad(2)  !< dT/dn = grad(1) - grad(2)*T_s; grad(2)=0 selects the original image difference
-        real(wp)              :: mw_s, rho_s, k_s, q_rxn, q_rad, q_cond
+        real(wp), intent(out) :: q_cond   !< Conductive heat flux from the surface into the gas [W/m^2]
+        real(wp)              :: mw_s, rho_s, k_s, q_rxn, q_rad
 
         call get_mixture_molecular_weight(Ys_s, mw_s)
         rho_s = pres*mw_s/(gas_constant*T_s)
@@ -232,8 +233,10 @@ contains
 
     end subroutine s_pick_bath_species
 
-    !> Solve for a reacting surface. thermal_bc=0: zero-normal-gradient T; 1: prescribed T; 2: energy balance.
-    subroutine s_solve_surface(pres, T_IP, T_wall, d, Ys_IP, W_species, thermal_bc, emissivity, T_rad, Ys_s, T_s, mdot_s, &
+    !> Solve for a reacting surface. thermal_bc=0: zero-normal-gradient T; 1: prescribed T; 2: energy balance. q_cond is the
+    !! conductive heat flux into the gas that closed the energy balance, for the gas to receive (ib_flux_wall); the other modes have
+    !! no energy balance and return zero.
+    subroutine s_solve_surface(pres, T_IP, T_wall, d, Ys_IP, W_species, thermal_bc, emissivity, T_rad, Ys_s, T_s, mdot_s, q_cond, &
                                & converged, thermal_grad)
 
         $:GPU_ROUTINE(parallelism='[seq]')
@@ -241,7 +244,7 @@ contains
         real(wp), intent(in)           :: pres, T_IP, T_wall, d, emissivity, T_rad
         real(wp), intent(in)           :: Ys_IP(num_species), W_species(num_species)
         integer, intent(in)            :: thermal_bc
-        real(wp), intent(out)          :: Ys_s(num_species), T_s, mdot_s
+        real(wp), intent(out)          :: Ys_s(num_species), T_s, mdot_s, q_cond
         logical, intent(out)           :: converged
         real(wp), optional, intent(in) :: thermal_grad(2)
         real(wp)                       :: grad(2)
@@ -251,6 +254,7 @@ contains
         converged = .false.
         Ys_s = Ys_IP
         mdot_s = 0._wp
+        q_cond = 0._wp
 
         select case (thermal_bc)
         case (0)
@@ -268,7 +272,7 @@ contains
         ! here for a fixed T_s, NVHPC OpenACC (whose cross-file IPO inlines both into this routine) returned non-converged
         ! species solves at ghost points the CPU build solved, and the wall fell back to inert.
         call s_solve_surface_energy(pres, T_IP, d, Ys_IP, W_species, thermal_bc == 2, emissivity, T_rad, Ys_s, T_s, mdot_s, &
-                                    & converged, grad)
+                                    & q_cond, converged, grad)
 
     end subroutine s_solve_surface
 
@@ -395,16 +399,17 @@ contains
     !! can be stepped over. A root pair inside a stretch where |F| grows would need F to turn and cross zero twice within one
     !! step of up to 20%. No root before T_surface_min or T_surface_max is reported as not converged.
     subroutine s_solve_surface_energy(pres, T_IP, d, Ys_IP, W_species, solve_temperature, emissivity, T_rad, Ys_s, T_s, mdot_s, &
-                                      & converged, grad)
+                                      & q_cond, converged, grad)
 
         $:GPU_ROUTINE(parallelism='[seq]')
 
         real(wp), intent(in)    :: pres, T_IP, d, emissivity, T_rad
         real(wp), intent(in)    :: Ys_IP(num_species), W_species(num_species)
         real(wp), intent(in)    :: grad(2)
-        logical, intent(in)     :: solve_temperature       !< False: only the species balance, at the given T_s
+        logical, intent(in)     :: solve_temperature  !< False: only the species balance, at the given T_s
         real(wp), intent(inout) :: Ys_s(num_species), T_s  !< In: initial composition and temperature
         real(wp), intent(out)   :: mdot_s
+        real(wp), intent(out)   :: q_cond  !< Conductive flux of the last balance, evaluated at the returned (Ys_s, T_s)
         logical, intent(out)    :: converged
         integer, parameter      :: max_eval = 160
         real(wp), parameter     :: step_frac = 0.05_wp, max_step_mult = 4._wp, fd_eps_T = 1.e-6_wp
@@ -413,10 +418,10 @@ contains
         ! solve. While walking only the sign of F is used, so species_tol suffices there; the bracket and the accepted state
         ! drive the species residual further, to where its own roundoff stops it.
         real(wp), parameter :: nested_tol = 1.e-12_wp
-        real(wp)            :: omega_s(num_species)
-        real(wp)            :: T_c, F_c, flux_scale, T_a, F_a, T_b, F_b, T_p, F_p, dir, step, step_mult, dT_secant, width, tol
-        logical             :: ok, started, tight, bracketed
-        integer             :: n, nslow
+        real(wp) :: omega_s(num_species)
+        real(wp) :: T_c, F_c, flux_scale, T_a, F_a, T_b, F_b, T_p, F_p, dir, step, step_mult, dT_secant, width, tol, q_probe
+        logical :: ok, started, tight, bracketed
+        integer :: n, nslow
 
         converged = .false.
         started = .false.
@@ -427,6 +432,7 @@ contains
         step_mult = 1._wp
         T_a = 0._wp; F_a = 0._wp; T_b = 0._wp; F_b = 0._wp; T_p = 0._wp; F_p = 0._wp; width = 0._wp
         mdot_s = 0._wp
+        q_cond = 0._wp
         T_c = T_s
 
         ! One species solve and energy residual per pass, at T_c, warm-started from the previous pass's composition
@@ -438,7 +444,7 @@ contains
                 return
             end if
             if (.not. ok) return
-            call s_surface_energy_residual(pres, T_IP, T_c, d, Ys_s, emissivity, T_rad, F_c, flux_scale, grad)
+            call s_surface_energy_residual(pres, T_IP, T_c, d, Ys_s, emissivity, T_rad, F_c, flux_scale, grad, q_cond)
             T_s = T_c
             if (abs(F_c) < energy_tol*flux_scale) then
                 if (tight) then
@@ -458,7 +464,7 @@ contains
                 T_p = T_c*(1._wp + fd_eps_T)
                 ! Keep the slope probe inside the surface window: at T_c = T_surface_max probe below instead
                 if (T_p > T_surface_max) T_p = T_c*(1._wp - fd_eps_T)
-                call s_surface_energy_residual(pres, T_IP, T_p, d, Ys_s, emissivity, T_rad, F_p, flux_scale, grad)
+                call s_surface_energy_residual(pres, T_IP, T_p, d, Ys_s, emissivity, T_rad, F_p, flux_scale, grad, q_probe)
             else if (.not. bracketed) then
                 if ((F_c < 0._wp) .neqv. (F_a < 0._wp)) then
                     bracketed = .true.

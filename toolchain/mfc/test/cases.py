@@ -6347,7 +6347,8 @@ def list_cases() -> typing.List[TestCaseBuilder]:
     # rank seam, still fits a rank's local grid
     react_amr_mods = {"m": 63, "n": 63, "parallel_io": "F", "t_stop": 1.0e-5, "t_save": 1.0e-5, "bc_x%beg": -3, "bc_x%grcbc_in": "F", **react_amr}
     react_amr_mods.update({"amr_block_beg(1)": 24, "amr_block_end(1)": 39, "amr_block_beg(2)": 20, "amr_block_end(2)": 35})
-    energy = {"patch_ib(1)%thermal_bc": 2, "patch_icpp(1)%alpha_rho(1)": 0.2336783034007213, "bc_x%alpha_rho_in(1)": 0.2336783034007213}
+    # thermal_bc = 2 requires ib_flux_wall (energy conservation at the surface)
+    energy = {"patch_ib(1)%thermal_bc": 2, "ib_flux_wall": "T", "patch_icpp(1)%alpha_rho(1)": 0.2336783034007213, "bc_x%alpha_rho_in(1)": 0.2336783034007213}
     for label, extra in (("Energy Balance", energy), ("Thermal Layer", {"patch_ib(1)%thermal_layer": 1.0e-3}), ("Flux Wall", {"ib_flux_wall": "T"})):
         for ppn in (1, 2):
             cases.append(
@@ -6441,6 +6442,40 @@ def list_cases() -> typing.List[TestCaseBuilder]:
         )
     )
 
+    # The surface energy balance under ib_flux_wall: the gas takes the balance's own conductive flux (ib_wall_src(ibw_q)), with both
+    # transport models. An inert isothermal cylinder in the same box keeps the diffusion stencil's conduction.
+    flux_balance = {
+        "m": 48,
+        "n": 48,
+        "parallel_io": "F",
+        "t_stop": 1.0e-5,
+        "t_save": 1.0e-5,
+        "ib_flux_wall": "T",
+        "ib_surface_wrt": "T",
+        "ib_heat_wrt": "T",
+        "patch_ib(1)%emissivity": 0.8,
+        "patch_ib(1)%T_rad": 300.0,
+        "num_ibs": 2,
+        "patch_ib(2)%geometry": 2,
+        "patch_ib(2)%x_centroid": 0.010,
+        "patch_ib(2)%y_centroid": 0.006,
+        "patch_ib(2)%radius": 0.001,
+        "patch_ib(2)%slip": "F",
+        "patch_ib(2)%thermal_bc": 1,
+        "patch_ib(2)%Twall": 1200.0,
+        "patch_ib(2)%surface_reaction": 0,
+    }
+    for model, label in ((1, "Mixture-Averaged"), (2, "Unity Lewis")):
+        cases.append(
+            define_case_f(
+                f"2D -> Chemistry -> IBM Reacting Surface -> Flux Wall -> Energy Balance and Inert Body -> {label}",
+                "examples/2D_ibm_reacting_surface/case.py",
+                args=["--bc2"],
+                mods={**flux_balance, "chem_params%transport_model": model},
+                override_tol=1e-6,
+            )
+        )
+
     # Inert flux wall: the same cylinder with surface_reaction = 0 under ib_flux_wall. Its wall faces carry no mass or species,
     # only conduction, pressure and viscous stresses, in the freestream flow and in a closed periodic box (examples/2D_ibm_wall_mass_budget).
     cases.append(
@@ -6521,6 +6556,7 @@ def list_cases() -> typing.List[TestCaseBuilder]:
                 "t_save": 2.0e-5,
                 "ib_surface_wrt": "T",
                 "patch_ib(1)%thermal_bc": 2,
+                "ib_flux_wall": "T",
                 "patch_icpp(1)%alpha_rho(1)": 0.2336783034007213,
                 "bc_x%alpha_rho_in(1)": 0.2336783034007213,
             },
@@ -7937,7 +7973,7 @@ def list_cases() -> typing.List[TestCaseBuilder]:
         cases.append(define_convergence_case("Convergence -> amr_check -> 2D -> immersed body -> reacting surface", spec))
         # The same with the energy-balance wall, the initial thermal layer (the block evaluates it on its own cells, so its initial
         # data is the fine grid's) and ib_flux_wall (the block's own wall fields)
-        for label, extra in (("thermal_bc = 2", {"patch_ib(1)%thermal_bc": 2}), ("thermal_layer", {"patch_ib(1)%thermal_layer": 3.0e-4}), ("ib_flux_wall", {"ib_flux_wall": "T"})):
+        for label, extra in (("thermal_bc = 2", {"patch_ib(1)%thermal_bc": 2, "ib_flux_wall": "T"}), ("thermal_layer", {"patch_ib(1)%thermal_layer": 3.0e-4}), ("ib_flux_wall", {"ib_flux_wall": "T"})):
             # 1e-7 for the energy balance: its bracketed solve stops at its own tolerance (5.6e-9 measured on MI250X)
             tol = 1.0e-7 if "thermal_bc" in label else 1.0e-8
             spec = ConvergenceSpec(runner=run_amr_check, case_path="examples/2D_ibm_reacting_surface/case.py", expected_order=0.0, tol=tol, params={**react, **extra})

@@ -807,8 +807,8 @@ contains
                         call nvtxStartRange("RHS-CHEM-DIFFUSION")
                         if (id == 2 .and. viscous) call s_split_axis_flux(-1._wp)
                         call s_compute_chemistry_diffusion_flux(id, q_prim_qp%vf, flux_src_rs_vf, irx, iry, irz, q_T_sf, &
-                                                                & rhs_marks, ib_wall_src(ibw_a), merge(merge(2, 1, ib_flux_wall), &
-                                                                & 0, ib))
+                                                                & rhs_marks, ib_wall_src(ibw_a), ib_wall_src(ibw_c), &
+                                                                & merge(merge(2, 1, ib_flux_wall), 0, ib))
                         if (id == 2 .and. viscous) call s_split_axis_flux(1._wp)
                         call nvtxEndRange
                     end if

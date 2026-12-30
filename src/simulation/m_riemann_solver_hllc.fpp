@@ -32,8 +32,8 @@ module m_riemann_solver_hllc
     use m_thermochem, only: gas_constant, get_mixture_molecular_weight, get_species_enthalpies_rt, molecular_weights
     use m_thermochem_state, only: get_mixture_caloric_state
     use m_riemann_state
-    use m_ibm, only: ib_markers, ib_markers_fine, ibw_fine, ib_wall_src, ib_wall_theta, ibw_e, ibw_u, ibw_a, ibw_m, ibw_v, ibw_f, &
-        & inj_alpha_trace
+    use m_ibm, only: ib_markers, ib_markers_fine, ibw_fine, ib_wall_src, ib_wall_theta, ibw_e, ibw_q, ibw_u, ibw_a, ibw_m, ibw_v, &
+        & ibw_f, inj_alpha_trace
 
     implicit none
 
@@ -1452,7 +1452,8 @@ contains
 
                                         ! ib_flux_wall: at a face between fluid and a flux-wall body the species, mass and energy
                                         ! fluxes are, with chemistry, the body cell's wall rates (s_ibm_correct_state) times its
-                                        ! area share and the fluid cell's positivity factor, signed into the gas; without, an
+                                        ! area share and the fluid cell's positivity factor, signed into the gas (the energy flux
+                                        ! includes the conduction of the surface energy balance, ibw_q); without, an
                                         ! injection port's fluid at the face's Riemann velocity (other faces impermeable). The
                                         ! momentum flux keeps the pressure terms and replaces what the Riemann mass flux carried
                                         ! with the wall's blowing gas
@@ -1518,7 +1519,8 @@ contains
                                                 end do
                                                 if (chemistry) then
                                                     flux_rs_vf(${SF('')}$, &
-                                                               & eqn_idx%E) = fw_a*ib_wall_src(ibw_e)%sf(${SF(' + fw_o')}$)
+                                                               & eqn_idx%E) = fw_a*(ib_wall_src(ibw_e)%sf(${SF(' + fw_o')}$) &
+                                                               & + ib_wall_src(ibw_q)%sf(${SF(' + fw_o')}$))
                                                 else
                                                     flux_rs_vf(${SF('')}$, &
                                                                & eqn_idx%E) = fw_m*ib_wall_src(ibw_e)%sf(${SF(' + fw_o')}$)
