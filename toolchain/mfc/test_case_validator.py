@@ -810,6 +810,7 @@ class TestAmrDefaults(unittest.TestCase):
         validate_case_constraints({**ib, **react}, "simulation")
         validate_case_constraints({**ib, "chemistry": "T", "cantera_file": "h2o2.yaml", "patch_ib(1)%thermal_bc": 1, "patch_ib(1)%Twall": 1200.0, "patch_ib(1)%thermal_layer": 1.0e-3}, "simulation")
         validate_case_constraints({**ib, **react, "patch_ib(1)%thermal_bc": 2, "ib_flux_wall": "T"}, "simulation")
+        validate_case_constraints({**ib, **react, "patch_ib(1)%thermal_bc": 2, "ib_flux_wall": "T", "ib_surface_wrt": "T", "ib_heat_wrt": "T"}, "simulation")
         validate_case_constraints({**ib, **react, "ib_flux_wall": "T"}, "simulation")
         port = {"ib_flux_wall": "T", "patch_ib(1)%v_blow": 0.05, "patch_ib(1)%inj_fluid": 1, "patch_ib(1)%inj_rho": 1.5, "patch_ib(1)%inj_radius": 0.06}
         port.update({"patch_ib(1)%inj_center(1)": 0.1})

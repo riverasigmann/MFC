@@ -195,6 +195,8 @@ module m_ibm
     !! two cells of the surface carry a weight, so summing weight*flux over them integrates over the surface; see
     !! s_record_gp_surface. AMR: each block's records are parked in gp_surf_park beside its list in gp_park. Kept out of
     !! ghost_point, whose private copies in the correction kernel overflow the CCE-OMP stack when it grows.
+    ! Row 7 caches the limiter-weighted wall area from the latest RHS.
+    ! It is parked with the AMR ghost records and is not written to output.
     real(wp), allocatable, dimension(:,:) :: gp_surf, gp_surf_park
     $:GPU_DECLARE(create='[gp_surf, gp_surf_park]')
     logical         :: record_surface
@@ -420,7 +422,7 @@ contains
         ! CCE-OMP's descriptor (lib-4425)
         @:ALLOCATE(ghost_points(1:max_num_gps))
         @:ALLOCATE(gp_prim_new(1:sys_size, 1:max_num_gps))
-        @:ALLOCATE(gp_surf(6, 1:max_num_gps))
+        @:ALLOCATE(gp_surf(7, 1:max_num_gps))
         $:GPU_ENTER_DATA(copyin='[gp_prim_new]')
         if (chemistry .and. chem_params%diffusion) then
             @:ALLOCATE(gp_tc_rec(4, 1:max_num_gps))
@@ -465,7 +467,7 @@ contains
             allocate (tmp_park(1:n_pool))
             call move_alloc(tmp_park, gp_park)
             $:GPU_ENTER_DATA(create='[gp_park]')
-            @:ALLOCATE(gp_surf_park(6, 1:n_pool))
+            @:ALLOCATE(gp_surf_park(7, 1:n_pool))
         end if
         ! Ghost-cell IBM, Tseng & Ferziger JCP (2003), Mittal & Iaccarino ARFM (2005)
         call s_find_ghost_points()
@@ -2353,8 +2355,13 @@ contains
 
         ! ib_flux_wall: a reacting body's records come only from the ghosts that set its face fluxes, with their faces' wall area
         if (ib_flux_wall) then
-            if (patch_ib(gp%ib_patch_id)%surface_reaction == 1) gp_surf(1, i) = f_flux_wall_record_area(ib_wall_src, &
-                & ib_wall_theta, ib_markers, gp%loc)
+            if (patch_ib(gp%ib_patch_id)%surface_reaction == 1) then
+                if (cv /= 0 .and. gp_surf(7, i) >= 0._wp) then
+                    gp_surf(1, i) = gp_surf(7, i)
+                else
+                    gp_surf(1, i) = f_flux_wall_record_area(ib_wall_src, ib_wall_theta, ib_markers, gp%loc, cv == 0)
+                end if
+            end if
         end if
 
         gp_surf(2, i) = T_s
@@ -2389,7 +2396,7 @@ contains
         write (file_loc, '(A,I0,A,I0,A)') trim(case_dir) // '/D/ib_surface_', proc_rank, '_', save_count, '.dat'
         open (newunit=unit, file=trim(file_loc), status='replace', action='write')
         do i = 1, num_gps
-            call s_write_gp_surface(unit, ghost_points(order(i)), gp_surf(:,order(i)))
+            call s_write_gp_surface(unit, ghost_points(order(i)), gp_surf(1:6,order(i)))
         end do
         if (allocated(ib_fine)) then
             do islot = 1, ib_coarse_slot - 1
@@ -2399,7 +2406,7 @@ contains
                 $:GPU_UPDATE(host='[gp_park(off + 1:off + n_f)]')
                 $:GPU_UPDATE(host='[gp_surf_park(:, off + 1:off + n_f)]')
                 do i = 1, n_f
-                    call s_write_gp_surface(unit, gp_park(off + i), gp_surf_park(:,off + i))
+                    call s_write_gp_surface(unit, gp_park(off + i), gp_surf_park(1:6,off + i))
                 end do
             end do
         end if
@@ -3318,7 +3325,10 @@ contains
                             c = c + 1
                             ghost_points(c)%loc(1) = i; ghost_points(c)%loc(2) = j; ghost_points(c)%loc(3) = k
                             ghost_points(c)%T_cond = T_cond_unset
-                            if (record_surface) gp_surf(1, c) = 0._wp
+                            if (record_surface) then
+                                gp_surf(1, c) = 0._wp
+                                gp_surf(7, c) = -1._wp
+                            end if
                             encoded_patch_id = ib_markers%sf(i, j, k)
                             call s_decode_patch_periodicity(encoded_patch_id, patch_id, xp, yp, zp)
                             call s_get_neighborhood_idx(patch_id, neighborhood_patch_id)
@@ -6289,10 +6299,27 @@ contains
     impure subroutine s_ib_flux_wall_slab(enter)
 
         logical, intent(in) :: enter
-        integer             :: ibm, o(3)
+        integer             :: ibm, o(3), a, n_f, loc(3)
+        integer(kind=8)     :: off
 
         if (.not. allocated(ibw_park)) return
         if (enter) call s_ibw_park(0_8, num_gps, .true., .false., [0, 0, 0])
+        if (.not. enter .and. record_surface) then
+            do ibm = 1, fine_lay_nb
+                o = 0
+                o(fine_lay_sd) = (ibm - 1)*fine_lay_w
+                off = ib_fine(fine_lay_slots(ibm))%off
+                n_f = ib_fine(fine_lay_slots(ibm))%num_gps
+                if (n_f > 0) then
+                    $:GPU_PARALLEL_LOOP(private='[a, loc]', firstprivate='[off, n_f, o]', present='[gp_park]')
+                    do a = 1, n_f
+                        loc = gp_park(off + a)%loc + o
+                        gp_surf_park(7, off + a) = f_flux_wall_record_area(ib_wall_src, ib_wall_theta, ib_markers_fine, loc, .true.)
+                    end do
+                    $:END_GPU_PARALLEL_LOOP()
+                end if
+            end do
+        end if
         call s_ib_wall_src_zero()
         if (enter) then
             do ibm = 1, fine_lay_nb
@@ -6318,7 +6345,7 @@ contains
         real(wp), parameter                                 :: ib_wall_share = 1.e-6_wp  !< trace consumption not limited
         real(wp)                                            :: dt_loc, use, th, rhoY, tot
         integer, dimension(3)                               :: lo, hi
-        integer                                             :: j, k, l, q
+        integer                                             :: j, k, l, q, i
         logical                                             :: fluid
 
         ! an AMR fine slab holds every face it solves (s_ib_flux_wall_slab)
@@ -6370,6 +6397,14 @@ contains
         end do
         $:END_GPU_PARALLEL_LOOP()
 
+        if (amr .and. record_surface .and. .not. ibw_fine) then
+            $:GPU_PARALLEL_LOOP(private='[i]', present='[ghost_points]')
+            do i = 1, num_gps
+                gp_surf(7, i) = f_flux_wall_record_area(ib_wall_src, ib_wall_theta, ib_markers, ghost_points(i)%loc, .true.)
+            end do
+            $:END_GPU_PARALLEL_LOOP()
+        end if
+
     end subroutine s_ib_flux_wall_prepare
 
     !> ib_flux_wall: sum over the wall faces of fluid cell (j, k, l) of the wall area per cell volume, times species q's consumption
@@ -6404,7 +6439,7 @@ contains
 
     !> ib_flux_wall: the surface area a reacting body's ghost point (j, k, l) stands for in its surface record, the wall area its
     !! fluid faces carry (a theta times their area, as the Riemann solver takes them); 0 off the faces
-    function f_flux_wall_record_area(src, theta, marks, loc) result(w)
+    function f_flux_wall_record_area(src, theta, marks, loc, limited) result(w)
 
         $:GPU_ROUTINE(parallelism='[seq]')
 
@@ -6412,7 +6447,8 @@ contains
         type(scalar_field), intent(in)                   :: theta
         type(integer_field), intent(in)                  :: marks  !< ib_markers, passed like src
         integer, dimension(3), intent(in)                :: loc
-        real(wp)                                         :: w
+        logical, intent(in)                              :: limited
+        real(wp)                                         :: w, factor
         real(wp), dimension(3)                           :: h
         integer, dimension(3)                            :: c
         integer                                          :: d, sgn
@@ -6424,8 +6460,11 @@ contains
             do sgn = -1, 1, 2
                 c = loc
                 c(d) = c(d) + sgn
-                if (marks%sf(c(1), c(2), c(3)) == 0) w = w + src(ibw_a)%sf(loc(1), loc(2), loc(3))*theta%sf(c(1), c(2), &
-                    & c(3))*h(1)*h(2)*h(3)/h(d)
+                if (marks%sf(c(1), c(2), c(3)) == 0) then
+                    factor = 1._wp
+                    if (limited) factor = theta%sf(c(1), c(2), c(3))
+                    w = w + src(ibw_a)%sf(loc(1), loc(2), loc(3))*factor*h(1)*h(2)*h(3)/h(d)
+                end if
             end do
         end do
 

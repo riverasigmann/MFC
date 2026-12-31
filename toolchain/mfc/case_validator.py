@@ -1353,11 +1353,26 @@ class CaseValidator:
         moving_any = any((self.get(f"patch_ib({i})%moving_ibm", 0) or 0) != 0 for i in bodies)
         self.prohibit(ib_flux_wall and moving_any, "ib_flux_wall requires every immersed boundary to be fixed (moving_ibm = 0)")
         self.prohibit(ib_flux_wall and self.get("hypoelasticity", "F") == "T", "ib_flux_wall is not supported with hypoelasticity")
-        # Under amr each fine block lays out its own wall fields, but the surface records weight its faces by the coarse positivity
-        # factors and the port flow sums are not split by level
+        # Experimental static reacting BC2 diagnostics: the RHS wall-area
+        # weights are retained with the active and parked ghost records.
+        # Other wall configurations remain restricted.
         amr_fw = ib_flux_wall and self.get("amr", "F") == "T"
+        amr_fw_bc2 = (
+            chem
+            and len(reacting) == len(bodies) > 0
+            and not moving_any
+            and not any(blows.values())
+            and not any(ported.values())
+            and (self.get("amr_regrid_int", 0) or 0) == 0
+            and self.get("amr_subcycle", "F") == "F"
+            and self.get("amr_max_level", 1) == 1
+            and self.get("amr_ref_ratio", 2) in (2, 4)
+            and self.get("amr_prolong", 1) == 1
+            and (self.get("ib_mass_relax", 0) or 0) == 0
+            and all(self.get(f"patch_ib({i})%thermal_bc", 0) == 2 and self.get(f"patch_ib({i})%geometry", 0) == 2 for i in bodies)
+        )
         self.prohibit(
-            amr_fw and any(self.get(k, "F") == "T" for k in ("ib_surface_wrt", "ib_heat_wrt")),
+            amr_fw and not amr_fw_bc2 and any(self.get(k, "F") == "T" for k in ("ib_surface_wrt", "ib_heat_wrt")),
             "ib_flux_wall with amr does not support ib_surface_wrt or ib_heat_wrt",
         )
         self.prohibit(amr_fw and any((self.get(f"patch_ib({i})%thermal_bc", 0) or 0) == 3 for i in bodies), "ib_flux_wall with amr does not support thermal_bc = 3")
@@ -3384,8 +3399,35 @@ class CaseValidator:
                 self.prohibit(moving, f"Scaled IBM requires zero velocity and rotation for patch_ib({i})")
         for key, value in required.items():
             self.prohibit(self.get(key) != value, f"acoustic_reduction requires {key} = {value}")
+        # Experimental acoustic scaling with static, single-level AMR.
+        if self.get("amr", "F") == "T":
+            self.prohibit(
+                self.get("amr_regrid_int", 0) != 0,
+                "Scaled AMR requires static refinement (amr_regrid_int = 0)",
+            )
+            self.prohibit(
+                self.get("amr_subcycle", "F") != "F",
+                "Scaled AMR requires amr_subcycle = F",
+            )
+            self.prohibit(
+                self.get("amr_max_level", 1) != 1,
+                "Scaled AMR requires amr_max_level = 1",
+            )
+            self.prohibit(
+                self.get("amr_ref_ratio", 2) not in (2, 4),
+                "Scaled AMR requires amr_ref_ratio = 2 or 4",
+            )
+            self.prohibit(
+                self.get("amr_prolong", 1) != 1,
+                "Scaled AMR requires amr_prolong = 1",
+            )
+            for i in range(1, self.get("num_ibs", 0) + 1):
+                self.prohibit(
+                    self.get(f"patch_ib({i})%moving_ibm", 0) != 0,
+                    "Scaled AMR requires stationary immersed bodies",
+                )
         unsupported = (
-            "amr proj_method igr cyl_coord mhd relativity hypoelasticity reactive_burn relax qbmm bubbles_euler bubbles_lagrange "
+            "proj_method igr cyl_coord mhd relativity hypoelasticity reactive_burn relax qbmm bubbles_euler bubbles_lagrange "
             "particles_lagrange surface_tension acoustic_source old_ic probe_wrt c_wrt gamma_wrt heat_ratio_wrt T_wrt "
             "bf_x bf_y bf_z bf_spatial_support synthetic_turbulence muscl_char"
         )

@@ -657,6 +657,8 @@ contains
     !! as the coarse binary variables).
     impure subroutine s_write_amr_to_formatted_database_file(t_step)
 
+        use m_thermochem, only: num_species, species_names
+
         integer, intent(in)                           :: t_step
         character(LEN=name_len), allocatable          :: vnames(:)
         real(wp), allocatable, dimension(:,:,:)       :: vbuf
@@ -666,14 +668,25 @@ contains
         character(LEN=4*name_len), allocatable        :: entry(:)
         integer, allocatable                          :: etypes(:), counts(:)
         character(LEN=4*name_len)                     :: mname, mvar
-        integer                                       :: ndims, dims(3), vdims(3), nvars, nadv
+        integer, allocatable                          :: species_idx(:)
+        integer                                       :: ndims, dims(3), vdims(3), nvars, nadv, nbase
         integer                                       :: k, i, ii, d, fm, fn, fp, ierr, r, kk, tot, e
 
         ! Variable list (same order used both for writing and for the /root multivar registration).
 
         nadv = eqn_idx%adv%end - eqn_idx%adv%beg + 1
-        nvars = 2 + num_dims + nadv
-        allocate (vnames(nvars))
+        nbase = 2 + num_dims + nadv
+        nvars = nbase
+
+        if (chemistry) then
+            if (chem_wrt_T) nvars = nvars + 1
+            do i = 1, num_species
+                if (chem_wrt_Y(i) .or. prim_vars_wrt) nvars = nvars + 1
+            end do
+        end if
+
+        allocate (vnames(nvars), species_idx(nvars))
+        species_idx = 0
         vnames(1) = 'rho'; vnames(2) = 'pres'
         do d = 1, num_dims
             write (vnames(2 + d), '(A,I0)') 'vel', d
@@ -681,6 +694,21 @@ contains
         do i = 1, nadv
             write (vnames(2 + num_dims + i), '(A,I0)') 'alpha', i
         end do
+
+        ii = nbase
+        if (chemistry) then
+            if (chem_wrt_T) then
+                ii = ii + 1
+                vnames(ii) = 'T'
+            end if
+            do i = 1, num_species
+                if (chem_wrt_Y(i) .or. prim_vars_wrt) then
+                    ii = ii + 1
+                    write (vnames(ii), '(A,A)') 'Y_', trim(species_names(i))
+                    species_idx(ii) = eqn_idx%species%beg + i - 1
+                end if
+            end do
+        end if
 
         if (format == format_binary) write (out%dbfile) amr_num_fine
 
@@ -747,8 +775,12 @@ contains
                     vbuf = real(q_prim_blk(eqn_idx%E)%sf, wp)
                 else if (ii <= 2 + num_dims) then
                     vbuf = real(q_prim_blk(eqn_idx%mom%beg + (ii - 3))%sf, wp)
-                else
+                else if (ii <= nbase) then
                     vbuf = real(q_prim_blk(eqn_idx%adv%beg + (ii - 3 - num_dims))%sf, wp)
+                else if (species_idx(ii) == 0) then
+                    vbuf = real(q_T_blk%sf, wp)
+                else
+                    vbuf = real(q_prim_blk(species_idx(ii))%sf, wp)
                 end if
                 call s_put_amr_block_variable(trim(vnames(ii)))
             end do
@@ -803,7 +835,7 @@ contains
             deallocate (counts)
         end if
 
-        deallocate (vnames)
+        deallocate (vnames, species_idx)
 
     contains
 
